@@ -195,9 +195,18 @@ class CommandLine(Fixture):
         self.assertEqual(cg.fill_unanchored(mine, {("S", "c1"): {"ref_chrom": "R14"}}), (1, 127))
         self.assertEqual(mine[("S", "c1")]["ref_chrom"], "R14")
 
+    def test_absent_contigs_take_cactus_chromosome(self):
+        mine = {("S", "c1"): {"ref_chrom": "_NONE_", "full_frags": 0, "full_bp": 0}, ("S", "c2"): {"ref_chrom": "_NONE_", "full_frags": 0, "full_bp": 0}}
+        cactus = {("S", "c1"): {"ref_chrom": "chrOther", "input_bp": "32876"}, ("S", "c2"): {"ref_chrom": "_NONE_", "input_bp": "9"}}
+        self.assertEqual(cg.fill_absent(mine, cactus), (1, 32876))
+        self.assertEqual((mine[("S", "c1")]["ref_chrom"], mine[("S", "c2")]["ref_chrom"]), ("chrOther", "_NONE_"))
+
     def test_shared_intervals(self):
         rows = [{"run": "r", "unit": "9", "assembly": a, "call": "inverted", "bp1_observed": b1, "bp2_observed": "100-200",
                  "bp1_published": "0-50", "bp2_published": "150-300"} for a, b1 in (("YH_A", "10-40"), ("YH_B", "20-60"))]
+        rows.append(dict(rows[0], assembly="YH_D", bp1_observed="-55"))          # a carrier that does not resolve it
+        self.assertEqual((cg.consensus(rows)[0]["bp1_shared"], cg.consensus(rows)[0]["bp1_resolved"]), ("20-40", "2/3"))
+        rows.pop()
         rows.append(dict(rows[0], assembly="DT_C", bp1_observed="100-200"))      # another species, elsewhere
         shared = {r["group"]: r for r in cg.consensus(rows)}
         self.assertEqual(sorted(shared), ["YH", "all"])                         # DT has one carrier: no row of its own

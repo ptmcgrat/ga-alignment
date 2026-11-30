@@ -148,6 +148,18 @@ def fill_unanchored(mine, cactus_contigs):
     return n, bp
 
 
+def fill_absent(mine, cactus_contigs):
+    """Contigs with no bases in the graph that Cactus still assigns to a chromosome: the graph cannot place them, so
+    they take Cactus's label. Returns their number and bases."""
+    n = bp = 0
+    for key, row in mine.items():
+        label = cactus_contigs.get(key, {}).get("ref_chrom", "_NONE_")
+        if not row["full_frags"] and row["ref_chrom"] == "_NONE_" and label not in ("", "_NONE_"):
+            row["ref_chrom"] = label
+            n, bp = n + 1, bp + int(cactus_contigs[key].get("input_bp") or 0)
+    return n, bp
+
+
 def consensus(inversions):
     """Per run and unit: each carrier's observed interval in the graph and the interval they all share."""
     rows = []
@@ -161,10 +173,11 @@ def consensus(inversions):
             continue                                    # a species with one carrier adds nothing to its own interval
         row = {"run": run, "unit": unit, "group": who, "carriers": ",".join(r["assembly"] for r in group)}
         for k in ("bp1", "bp2"):
-            ivs = [interval(r[k + "_observed"]) for r in group]
+            ivs = [iv for iv in (interval(r[k + "_observed"]) for r in group) if iv]   # the carriers that resolve it
+            row[k + "_resolved"] = "{}/{}".format(len(ivs), len(group))
             pub = interval(group[0][k + "_published"])
             row[k + "_published_width"] = pub[1] - pub[0] if pub else ""
-            if ivs and all(ivs):
+            if ivs:
                 lo, hi = max(a for a, _ in ivs), min(b for _, b in ivs)
                 row[k + "_shared"] = "{}-{}".format(lo, hi) if lo <= hi else "none (intervals disjoint)"
                 row[k + "_shared_width"] = hi - lo if lo <= hi else ""
@@ -321,6 +334,8 @@ def check_run(folder, reference, ref_labels, units, expected, paf_calls, paf_run
     for key, row in mine.items():
         if row["full_frags"]:
             row["ref_chrom"] = named(chroms[key].most_common(1)[0][0]) if chroms[key] else "_UNKNOWN_"
+    for key in sizes:                                   # contigs with no bases in the graph too
+        mine.setdefault(key, {"full_bp": 0, "full_frags": 0, "clip_bp": 0, "clip_frags": 0, "ref_chrom": "_NONE_"})
     absent = {phase: read_beds(out / "{}.stats".format(name) / ("clipped.full.beds.tar.gz" if phase == "full" else "clipped.beds.tar.gz"))
               for phase in graphs}
     problems = []
@@ -336,6 +351,7 @@ def check_run(folder, reference, ref_labels, units, expected, paf_calls, paf_run
                 problems.append("{} {} {}: {} in graph + {} absent != {}".format(phase, genome, contig, row[phase + "_bp"], missing, length))
     cactus_contigs = {(r["genome"], r["contig"]): r for r in read_cactus_table(out / "{}.stats".format(name) / "clipped-by-input-contig.tsv.gz")}
     result["unanchored"] = fill_unanchored(mine, cactus_contigs)
+    result["absent_assigned"] = fill_absent(mine, cactus_contigs)
     for (genome, contig), length in sorted(sizes.items()):
         row = mine.get((genome, contig), {"full_bp": 0, "full_frags": 0, "clip_bp": 0, "clip_frags": 0, "ref_chrom": "_NONE_"})
         c = cactus_contigs.get((genome, contig))
@@ -492,13 +508,18 @@ def write_report(path, results, version):
         n, bp = res.get("unanchored", (0, 0))
         if n:
             lines.append("- {}: {} contig(s), {:,} bp, touch no reference node; their chromosome is Cactus's".format(res["run"], n, bp))
+        n, bp = res.get("absent_assigned", (0, 0))
+        if n:
+            lines.append("- {}: {} contig(s), {:,} bp, have no bases in the graph though Cactus assigns them a chromosome; "
+                         "their chromosome is Cactus's".format(res["run"], n, bp))
     shared = consensus(inv)
     if shared:
         lines += ["", "## Breakpoint intervals shared by the carriers in the graph (reported, for project 2b)", "",
-                  "| run | unit | group | carriers | breakpoint 1 shared (width; published width) | breakpoint 2 shared (width; published width) |",
+                  "| run | unit | group | carriers | breakpoint 1 shared (width; published width; carriers resolving it) | "
+                  "breakpoint 2 shared (width; published width; carriers resolving it) |",
                   "|---|---|---|---|---|---|"]
-        lines += ["| {run} | {unit} | {group} | {carriers} | {bp1_shared} ({bp1_shared_width}; {bp1_published_width}) | "
-                  "{bp2_shared} ({bp2_shared_width}; {bp2_published_width}) |".format(**r) for r in shared]
+        lines += ["| {run} | {unit} | {group} | {carriers} | {bp1_shared} ({bp1_shared_width}; {bp1_published_width}; {bp1_resolved}) | "
+                  "{bp2_shared} ({bp2_shared_width}; {bp2_published_width}; {bp2_resolved}) |".format(**r) for r in shared]
     lines += ["", "## Reference-only stretches", "", "| run | contig | graph only | PAF only | Cactus refgaps | graph in PAF | PAF in graph | flag |",
               "|---|---|---|---|---|---|---|---|"]
     for r in (x for res in results for x in res["refonly"]):
@@ -612,7 +633,7 @@ def main(argv=None, deps=None, now=None):
                       ("assignment", ["run", "genome", "contig", "length", "cactus", "cactus_reason", "paf", "paf_label", "paf_share", "status"])):
         pafkit.write_tsv(outdir / (key + ".tsv"), cols, [x for r in results for x in r[key]])
     pafkit.write_tsv(outdir / "shared_intervals.tsv", ["run", "unit", "group", "carriers", "bp1_shared", "bp1_shared_width", "bp1_published_width",
-                                                      "bp2_shared", "bp2_shared_width", "bp2_published_width"],
+                                                      "bp1_resolved", "bp2_shared", "bp2_shared_width", "bp2_published_width", "bp2_resolved"],
                      consensus([x for r in results for x in r["inversions"]]))
     failed = write_report(outdir / "report.md", results, args.version)
     print("Results written to {}".format(outdir))
