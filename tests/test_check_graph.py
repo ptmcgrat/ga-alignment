@@ -198,10 +198,27 @@ class CommandLine(Fixture):
     def test_shared_intervals(self):
         rows = [{"run": "r", "unit": "9", "assembly": a, "call": "inverted", "bp1_observed": b1, "bp2_observed": "100-200",
                  "bp1_published": "0-50", "bp2_published": "150-300"} for a, b1 in (("YH_A", "10-40"), ("YH_B", "20-60"))]
-        row = cg.consensus(rows)[0]
+        rows.append(dict(rows[0], assembly="DT_C", bp1_observed="100-200"))      # another species, elsewhere
+        shared = {r["group"]: r for r in cg.consensus(rows)}
+        self.assertEqual(sorted(shared), ["YH", "all"])                         # DT has one carrier: no row of its own
+        self.assertEqual(shared["all"]["bp1_shared"], "none (intervals disjoint)")
+        row = shared["YH"]
         self.assertEqual((row["carriers"], row["bp1_shared"], row["bp1_shared_width"], row["bp1_published_width"]), ("YH_A,YH_B", "20-40", 20, 50))
+        rows.pop()
         rows[1]["bp1_observed"] = "45-60"
         self.assertEqual(cg.consensus(rows)[0]["bp1_shared"], "none (intervals disjoint)")
+
+    def test_a_run_without_a_clip_graph(self):
+        clip = sorted(p for p in (self.run / "out").glob("*.gfa.gz") if ".full." not in p.name)
+        for p in clip:
+            p.unlink()
+        code, out = self.run_main("--go", stamp=9)
+        self.assertEqual(code, 0, out)
+        checks = self.root / "scratch" / "graph" / "GR_v1" / "checks" / "20260102-030409"
+        exact = pafkit.read_table(checks / "exact.tsv")
+        self.assertEqual([r["graph"] for r in exact], ["full"])
+        self.assertEqual([r["status"] for r in pafkit.read_table(checks / "accounting.tsv")], ["pass"])
+        self.assertEqual([r["graph"] for r in pafkit.read_table(checks / "measured.tsv")], ["full"])
 
     def test_dry_run_writes_nothing(self):
         code, out = self.run_main()

@@ -2,7 +2,7 @@
 """The graph checks of spec section 5 (agreed 2026-11-25), for runs in <scratch>/graph/<version>/.
 
 For each run (a folder written by build_graph.py whose last run ended with exit status 0), from its full graph
-(<name>.full.gfa.gz) and clip graph (<name>.gfa.gz), its inputs (seqfile.txt) and Cactus's stats tables:
+(<name>.full.gfa.gz) and clip graph (<name>.gfa.gz, when the run wrote one), its inputs (seqfile.txt) and Cactus's stats tables:
   exact           every walk (W line) in both graphs spells its input contig over its start-end range, compared in
                   upper case, with the first differing position; the reference (the H line's RS tag) has one walk
                   per reference contig, complete, forward only, and visiting no node twice
@@ -154,9 +154,12 @@ def consensus(inversions):
     groups = collections.defaultdict(list)
     for r in inversions:
         if r["call"] == "inverted":
-            groups[(r["run"], r["unit"])].append(r)
-    for (run, unit), group in sorted(groups.items()):
-        row = {"run": run, "unit": unit, "carriers": ",".join(r["assembly"] for r in group)}
+            groups[(r["run"], r["unit"], "all")].append(r)
+            groups[(r["run"], r["unit"], r["assembly"].split("_")[0])].append(r)
+    for (run, unit, who), group in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] != "all", kv[0][2])):
+        if who != "all" and len(group) < 2:
+            continue                                    # a species with one carrier adds nothing to its own interval
+        row = {"run": run, "unit": unit, "group": who, "carriers": ",".join(r["assembly"] for r in group)}
         for k in ("bp1", "bp2"):
             ivs = [interval(r[k + "_observed"]) for r in group]
             pub = interval(group[0][k + "_published"])
@@ -284,6 +287,8 @@ def check_run(folder, reference, ref_labels, units, expected, paf_calls, paf_run
     genomes = {sample: pafkit.read_fasta(path) for sample, path in read_seqfile(folder)}
     graphs, sizes_by_phase = {}, {}
     for phase, filename in (("clip", "{}.gfa.gz"), ("full", "{}.full.gfa.gz")):   # one graph in memory at a time
+        if phase == "clip" and not (out / filename.format(name)).exists():
+            continue                                    # the full graph's run writes only the full graph (step 6)
         graph = read_gfa(out / filename.format(name))
         problems, spelled = exact_checks(graph, phase, genomes, reference)
         result["exact"].append({"run": name, "graph": phase, "walks": len(graph["walks"]), "bp_spelled": spelled,
@@ -334,7 +339,7 @@ def check_run(folder, reference, ref_labels, units, expected, paf_calls, paf_run
     for (genome, contig), length in sorted(sizes.items()):
         row = mine.get((genome, contig), {"full_bp": 0, "full_frags": 0, "clip_bp": 0, "clip_frags": 0, "ref_chrom": "_NONE_"})
         c = cactus_contigs.get((genome, contig))
-        ours = {"ref_chrom": row["ref_chrom"], "input_bp": length, **{k: row[k] for k in ("full_bp", "full_frags", "clip_bp", "clip_frags")}}
+        ours = {"ref_chrom": row["ref_chrom"], "input_bp": length, **{k: row[k] for p in graphs for k in (p + "_bp", p + "_frags")}}
         if c is None or any(str(ours[k]) != c.get(k) for k in ours):
             problems.append("contig {} {}: ours {} vs Cactus {}".format(genome, contig, ours, c))
     per_chrom = collections.defaultdict(lambda: collections.Counter())
@@ -348,7 +353,7 @@ def check_run(folder, reference, ref_labels, units, expected, paf_calls, paf_run
     cactus_chroms = {(r["ref_chrom"], r["genome"]): r for r in read_cactus_table(out / "{}.stats".format(name) / "clipped-by-reference-contig.tsv")}
     for key, t in sorted(per_chrom.items()):
         c = cactus_chroms.get(key)
-        if c is None or any(str(t[k]) != c.get(k) for k in ACCOUNT_COLUMNS):
+        if c is None or any(str(t[k]) != c.get(k) for k in ACCOUNT_COLUMNS if k[:4] not in ("full", "clip") or k[:4] in graphs):
             problems.append("reference contig {} {}: ours {} vs Cactus {}".format(key[0], key[1], dict(t), c))
     if set(cactus_chroms) != set(per_chrom):
         problems.append("rows only in Cactus's table: {}".format(sorted(set(cactus_chroms) - set(per_chrom))))
@@ -428,7 +433,7 @@ def check_run(folder, reference, ref_labels, units, expected, paf_calls, paf_run
     # measured
     stats_dir = out / "{}.stats".format(name)
     disk = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
-    for phase in ("full", "clip"):
+    for phase in sizes_by_phase:
         nodes, edges, length_bp = sizes_by_phase[phase]
         result["measured"].append({"run": name, "graph": phase, "nodes": nodes, "edges": edges, "length_bp": length_bp,
                                    "wall_min": round(record.get("wall_s", 0) / 60, 1), "cpu_h": round(record.get("cpu_s", 0) / 3600, 2),
@@ -490,9 +495,9 @@ def write_report(path, results, version):
     shared = consensus(inv)
     if shared:
         lines += ["", "## Breakpoint intervals shared by the carriers in the graph (reported, for project 2b)", "",
-                  "| run | unit | carriers | breakpoint 1 shared (width; published width) | breakpoint 2 shared (width; published width) |",
-                  "|---|---|---|---|---|"]
-        lines += ["| {run} | {unit} | {carriers} | {bp1_shared} ({bp1_shared_width}; {bp1_published_width}) | "
+                  "| run | unit | group | carriers | breakpoint 1 shared (width; published width) | breakpoint 2 shared (width; published width) |",
+                  "|---|---|---|---|---|---|"]
+        lines += ["| {run} | {unit} | {group} | {carriers} | {bp1_shared} ({bp1_shared_width}; {bp1_published_width}) | "
                   "{bp2_shared} ({bp2_shared_width}; {bp2_published_width}) |".format(**r) for r in shared]
     lines += ["", "## Reference-only stretches", "", "| run | contig | graph only | PAF only | Cactus refgaps | graph in PAF | PAF in graph | flag |",
               "|---|---|---|---|---|---|---|---|"]
@@ -606,7 +611,7 @@ def main(argv=None, deps=None, now=None):
                       ("measured", ["run", "graph", "nodes", "edges", "length_bp", "wall_min", "cpu_h", "largest_process_gb", "disk_gb"]),
                       ("assignment", ["run", "genome", "contig", "length", "cactus", "cactus_reason", "paf", "paf_label", "paf_share", "status"])):
         pafkit.write_tsv(outdir / (key + ".tsv"), cols, [x for r in results for x in r[key]])
-    pafkit.write_tsv(outdir / "shared_intervals.tsv", ["run", "unit", "carriers", "bp1_shared", "bp1_shared_width", "bp1_published_width",
+    pafkit.write_tsv(outdir / "shared_intervals.tsv", ["run", "unit", "group", "carriers", "bp1_shared", "bp1_shared_width", "bp1_published_width",
                                                       "bp2_shared", "bp2_shared_width", "bp2_published_width"],
                      consensus([x for r in results for x in r["inversions"]]))
     failed = write_report(outdir / "report.md", results, args.version)
