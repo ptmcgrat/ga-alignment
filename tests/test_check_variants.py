@@ -17,7 +17,7 @@ RECORDS = [
     "NC_1\t3\t>1>3\tG\tT\t60\t.\tLV=0;RS=3;RD=4\tGT\t1\t0",
     "NC_1\t10\t>3>5\tCGTA\tC\t60\t.\tLV=0;RS=10;RD=14\tGT\t0\t1",
     "NC_1\t20\t>5>9\tT\tT" + "A" * 60 + "\t60\t.\tLV=0;RS=20;RD=21\tGT\t1\t.",
-    "NC_1\t11\t>6>8\tG\tA\t60\t.\tLV=1;PS=>3>5;RS=11;RD=12\tGT\t1\t0",
+    "NC_1\t11\t>6>8\tG\tA\t60\t.\tLV=1;PS=>3>5;RS=10;RD=14\tGT\t1\t0",
 ]
 
 
@@ -72,6 +72,17 @@ class CheckVariantsTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("samples 1", text)
         self.assertIn("rs_rd 1", text)
+
+    def test_nested_records_carry_their_top_level_span(self):
+        outside = RECORDS[3].replace("NC_1\t11\t", "NC_1\t15\t").replace("\tG\tA\t", "\tG\tA\t".replace("G", REF[14]))
+        orphan = RECORDS[3].replace("RS=10;RD=14", "RS=10;RD=13")
+        self.write_vcf(RECORDS[:3] + [outside, orphan])
+        code, out, d = self.main("--go")
+        text = (d / "report.md").read_text()
+        self.assertEqual(code, 1)
+        self.assertIn("nested_outside 1", text)
+        self.assertIn("nested_parent 1", text)
+        self.assertNotIn("rs_rd", text)
 
     def test_dry_run_and_no_overwrite(self):
         code, out, d = self.main()

@@ -5,9 +5,11 @@ Reads graph/<version>/<run>/variants/<run>.full.vcf.gz and the run's reference F
 and writes graph/<version>/<run>/variants/checks/<stamp>/: report.md, levels.tsv, kinds.tsv, samples.tsv,
 chromosomes.tsv, spectrum.tsv.
 
-Exact (pass or fail): every record's CHROM is a reference contig; its REF equals the reference at POS (upper case); its
-RS and RD tags, where present, equal POS and POS + len(REF); it has one genotype per sample; the samples are the run's
-genomes except the reference.
+Exact (pass or fail): every record's CHROM is a reference contig; its REF equals the reference at POS (upper case); it has
+one genotype per sample; the samples are the run's genomes except the reference. RS and RD give the reference span of the
+record's top-level site (vg deconstruct): for a top-level record they equal POS and POS + len(REF); a nested record lies
+within them, and they equal the span of a top-level record on the same chromosome (rule corrected 2026-12-01: the first
+version wrongly expected every record's own span).
 
 Reported: records by nesting level (LV); top-level (LV=0) records by kind: SNV, small (< 50 bp: indels and multi-base
 changes), and >= 50 bp as insertion, deletion or complex; per sample at top level: called, non-reference, missing; per
@@ -55,13 +57,20 @@ def genotype(field):
 def check(vcf, reference, expected_samples):
     """One pass over the VCF; returns the problems (kind: [count, examples]) and the summaries."""
     problems = collections.defaultdict(lambda: [0, []])
-    def problem(what, example):
-        problems[what][0] += 1
+    def problem(what, example, n=1):
+        problems[what][0] += n
         if len(problems[what][1]) < 5:
             problems[what][1].append(example)
     levels, kinds = collections.Counter(), collections.Counter()
     per_sample, per_chrom, spectrum = None, collections.defaultdict(collections.Counter), collections.Counter()
     samples = []
+    current, top_spans, nested_spans = None, set(), collections.Counter()
+    def close_chromosome():
+        for (rs, rd), n in nested_spans.items():
+            if (rs, rd) not in top_spans:
+                problem("nested_parent", "{}:{}-{} ({} nested records; no top-level record spans it)".format(current, rs, rd, n), n)
+        top_spans.clear()
+        nested_spans.clear()
     with gzip.open(vcf, "rt") as fh:
         for line in fh:
             if line.startswith("##"):
@@ -80,13 +89,24 @@ def check(vcf, reference, expected_samples):
                 problem("contig", "{}:{}".format(chrom, pos))
             elif seq[pos - 1:pos - 1 + len(ref)] != ref.upper().encode():
                 problem("ref", "{}:{} REF {} reference {}".format(chrom, pos, ref[:20], seq[pos - 1:pos - 1 + min(len(ref), 20)].decode()))
-            if "RS" in info and (int(info["RS"]) != pos or int(info.get("RD", pos + len(ref))) != pos + len(ref)):
-                problem("rs_rd", "{}:{} RS={} RD={} len(REF)={}".format(chrom, pos, info["RS"], info.get("RD"), len(ref)))
+            if chrom != current:
+                close_chromosome()
+                current = chrom
+            level = info.get("LV", "0")
+            if "RS" in info:
+                rs, rd = int(info["RS"]), int(info.get("RD", pos + len(ref)))
+                if level == "0":
+                    if rs != pos or rd != pos + len(ref):
+                        problem("rs_rd", "{}:{} RS={} RD={} len(REF)={}".format(chrom, pos, rs, rd, len(ref)))
+                    top_spans.add((rs, rd))
+                else:
+                    if not (rs <= pos and pos + len(ref) <= rd):
+                        problem("nested_outside", "{}:{} LV={} outside RS={} RD={}".format(chrom, pos, level, rs, rd))
+                    nested_spans[(rs, rd)] += 1
             gts = f[9:]
             if len(gts) != len(samples):
                 problem("genotypes", "{}:{} {} genotypes for {} samples".format(chrom, pos, len(gts), len(samples)))
                 continue
-            level = info.get("LV", "0")
             levels[level] += 1
             if level != "0":
                 continue
@@ -101,6 +121,7 @@ def check(vcf, reference, expected_samples):
                 carriers += state == "alt"
             if len(alts) == 1:
                 spectrum[carriers] += 1
+    close_chromosome()
     return problems, {"samples": samples, "levels": levels, "kinds": kinds, "per_sample": per_sample or {},
                       "per_chrom": per_chrom, "spectrum": spectrum}
 
