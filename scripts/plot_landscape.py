@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Figures from summarize_landscape.py's tables (spec section 5, item 7; rewritten 2026-12-02, replacing zip 022's).
+"""Figures from summarize_landscape.py's tables (spec section 5, item 7; rewritten in zip 023, revised in zip 024).
 
 Reads graph/<version>/<run>/landscape/<stamp>/ (the newest, or --tables) and writes its figures/ folder, never
 overwritten, each figure as PNG (300 dpi) and PDF:
   fig1c_composition  each genome's share of the SV graph's sequence (%), in construction order
   fig3a_heatmap      length differences at the heatmap's SV sites; genomes grouped by species; sites ordered by
                      carrier count, then allele pattern
-  fig3b_types        SV alleles by class          fig3c_lengths   SV allele lengths in groups of carrier counts
-  genomes            non-reference alleles per 1,000 called sites, per genome (S: Sanger or Cambridge, G: Georgia
-                     Tech, U: UMD)
+  fig3b_types        SV alleles by class, inversions in their own panel
+  fig3c_lengths      SV allele lengths in groups of carrier counts
+  genomes            per genome: SNVs, indels and MNPs per 1,000 called leaves; SV alleles per 1,000 called SV units;
+                     inversions as counts (S: Sanger or Cambridge, G: Georgia Tech, U: UMD)
   spectrum           share of each kind's alleles by carrier count
-  groups             alleles specific to a species, ecogroup or subradiation: fixed and private, by kind
-  density_sv, density_snv   sites per 1 Mb window along the linkage groups; inversions boxed, the LG5 W inversion
-                     dashed, the LG10 MSY marked
-  relationships      Jaccard similarity of SV alleles between genomes, and a PCA; also writes nj_tree.nwk
+  groups, groups_pairs   alleles specific to a species, ecogroup or subradiation (fixed, private); SV alleles per pair
+                     of members of each species (equal-size comparison)
+  density_sv, density_snv, density_indel   per 1 Mb window along the linkage groups; inversions boxed, the LG5 W
+                     inversion dashed, the LG10 MSY marked
+  relationships      allele-mismatch distance between genomes (the reference included) for SV units and SNV leaves,
+                     and a PCA of SV alleles; also writes nj_tree_sv.nwk and nj_tree_snv.nwk
 Dry run by default; --go draws.
 """
 import argparse
@@ -27,8 +30,11 @@ import pafkit  # noqa: E402
 DEFAULT_SCRATCH = Path.home() / "scratch" / "ga-alignment"
 SV = ("complete_deletion", "partial_deletion", "partial_insertion", "complete_insertion", "inversion")
 COLORS = {"complete_deletion": "#A6611A", "partial_deletion": "#DFC27D", "partial_insertion": "#80CDC1",
-          "complete_insertion": "#018571", "inversion": "#222222", "snv": "#3182bd", "small": "#9ecae1", "sv": "#e6550d"}
+          "complete_insertion": "#018571", "inversion": "#222222", "snv": "#3182bd", "indel": "#9ecae1", "mnp": "#756bb1",
+          "sv": "#e6550d"}
 LABEL = {c: c.replace("_", " ") for c in COLORS}
+LABEL.update({"snv": "SNVs", "indel": "indels (< 50 bp)", "mnp": "MNPs", "sv": "SVs (>= 50 bp)"})
+INSDEL = SV[:4]
 SOURCE = {g: "S" for g in ("AC_SAMEA123396440", "AC_SAMEA123396441", "AC_fAstCal68", "AS_SAMEA123396442", "AS_Sanger",
                           "DT_SAMEA123396444", "MZ_SAMEA123396453", "MZ_SAMEA123396454")}
 SOURCE["MZ_UMD2025"] = "U"
@@ -107,13 +113,15 @@ def draw_sv(plt, np, d, out):
         bar.set_label("Length difference vs reference (bp)", fontsize=8)
         save(plt, fig, out, "fig3a_heatmap")
     types = {r["class"]: int(r["alleles"]) for r in pafkit.read_table(d / "sv_types.tsv")}
-    fig, ax = plt.subplots(figsize=(5.5, 4.5))
-    bars = ax.bar([LABEL[c] for c in SV], [types.get(c, 0) for c in SV], color=[COLORS[c] for c in SV])
-    for b, c in zip(bars, SV):
-        ax.text(b.get_x() + b.get_width() / 2, b.get_height(), "{:,}".format(types.get(c, 0)), ha="center", va="bottom", fontsize=8)
+    fig, (ax, axi) = plt.subplots(1, 2, figsize=(7, 4.5), gridspec_kw={"width_ratios": [4, 1], "wspace": 0.5})
+    for axis, classes in ((ax, INSDEL), (axi, ("inversion",))):
+        bars = axis.bar([LABEL[c] for c in classes], [types.get(c, 0) for c in classes], color=[COLORS[c] for c in classes])
+        for b_, c in zip(bars, classes):
+            axis.text(b_.get_x() + b_.get_width() / 2, b_.get_height(), "{:,}".format(types.get(c, 0)), ha="center", va="bottom", fontsize=8)
+        axis.tick_params(axis="x", rotation=40, labelsize=8)
+        tidy(axis)
     ax.set_ylabel("SV alleles")
-    ax.tick_params(axis="x", rotation=40, labelsize=8)
-    tidy(ax)
+    axi.set_title("own scale", fontsize=8)
     save(plt, fig, out, "fig3b_types")
     lengths = pafkit.read_table(d / "sv_lengths.tsv")
     n = max([int(r["carriers"]) for r in lengths] + [len(genomes), 1])
@@ -142,17 +150,22 @@ def draw_sv(plt, np, d, out):
 def draw_genomes(plt, d, out):
     rows = pafkit.read_table(d / "genomes.tsv")
     names = ["{} ({})".format(r["genome"], SOURCE.get(r["genome"], "G")) for r in rows][::-1]
-    fig, axes = plt.subplots(1, 3, figsize=(13, 0.28 * len(rows) + 1.5), sharey=True)
-    for ax, (title, keys) in zip(axes, (("SNVs", ("snv",)), ("Small changes (< 50 bp)", ("small",)), ("SV alleles", SV))):
+    panels = (("SNVs", ("snv",), "called_leaves"), ("Indels (< 50 bp)", ("indel",), "called_leaves"), ("MNPs", ("mnp",), "called_leaves"),
+              ("SV insertions and deletions", INSDEL, "called_units"), ("Inversions", ("inversion",), None))
+    fig, axes = plt.subplots(1, 5, figsize=(18, 0.28 * len(rows) + 1.5), sharey=True)
+    for ax, (title, keys, denom) in zip(axes, panels):
         left = [0.0] * len(rows)
         for k in keys:
-            vals = [1000 * int(r[k]) / max(int(r["called"]), 1) for r in rows][::-1]
+            vals = [(1000 * int(r[k]) / max(int(r[denom]), 1)) if denom else int(r[k]) for r in rows][::-1]
             ax.barh(names, vals, left=left, color=COLORS[k], label=LABEL[k] if len(keys) > 1 else None)
-            left = [a + b for a, b in zip(left, vals)]
+            left = [a_ + b_ for a_, b_ in zip(left, vals)]
+        if denom is None:
+            for y, v in enumerate(left):
+                ax.text(v, y, " {:.0f}".format(v), va="center", fontsize=6)
         ax.set_title(title, fontsize=9)
-        ax.set_xlabel("per 1,000 called sites")
+        ax.set_xlabel("per 1,000 called {}".format("leaves" if denom == "called_leaves" else "SV units") if denom else "alleles carried")
         tidy(ax)
-    axes[2].legend(fontsize=7)
+    axes[3].legend(fontsize=6)
     axes[0].tick_params(axis="y", labelsize=7)
     save(plt, fig, out, "genomes")
 
@@ -160,7 +173,7 @@ def draw_genomes(plt, d, out):
 def draw_spectrum(plt, d, out):
     rows = pafkit.read_table(d / "spectrum.tsv")
     fig, ax = plt.subplots(figsize=(6, 4))
-    for k in ("snv", "small", "sv"):
+    for k in ("snv", "indel", "mnp", "sv"):
         pts = sorted((int(r["carriers"]), int(r["alleles"])) for r in rows if r["kind"] == k)
         total = sum(v for _, v in pts) or 1
         ax.plot([c for c, _ in pts], [100 * v / total for _, v in pts], marker="o", ms=3, color=COLORS[k], label=LABEL[k])
@@ -176,7 +189,7 @@ def draw_groups(plt, d, out):
     rows = pafkit.read_table(d / "groups.tsv")
     levels = ("species", "ecogroup", "subradiation")
     fig, axes = plt.subplots(3, 3, figsize=(14, 9), squeeze=False)
-    for i, kind in enumerate(("sv", "small", "snv")):
+    for i, kind in enumerate(("sv", "indel", "snv")):
         for j, level in enumerate(levels):
             ax = axes[i, j]
             names = sorted({r["group"] for r in rows if r["level"] == level})
@@ -191,11 +204,25 @@ def draw_groups(plt, d, out):
     axes[0, 0].legend(fontsize=7)
     fig.tight_layout()
     save(plt, fig, out, "groups")
+    pairs = pafkit.read_table(d / "groups_pairs.tsv")
+    if pairs:
+        fig, ax = plt.subplots(figsize=(7, 4))
+        names = [r["species"] for r in pairs]
+        fixed = [float(r["mean_fixed_per_pair"]) for r in pairs]
+        priv = [float(r["mean_private_per_pair"]) for r in pairs]
+        ax.bar(names, fixed, color="#3182bd", label="fixed in the pair")
+        ax.bar(names, priv, bottom=fixed, color="#9ecae1", label="in one of the pair")
+        for i, r in enumerate(pairs):
+            ax.text(i, fixed[i] + priv[i], " {} pairs".format(r["pairs"]), ha="center", va="bottom", fontsize=7, rotation=90)
+        ax.set_ylabel("SV alleles found in no other species, per pair")
+        ax.legend(fontsize=8)
+        tidy(ax)
+        save(plt, fig, out, "groups_pairs")
 
 
 def draw_density(plt, np, d, out):
     rows = pafkit.read_table(d / "windows.tsv")
-    for kind in ("sv", "snv"):
+    for kind in ("sv", "snv", "indel"):
         data = {}
         for r in rows:
             if r["kind"] == kind and r["chrom"] in LG:
@@ -226,45 +253,58 @@ def draw_density(plt, np, d, out):
         save(plt, fig, out, "density_" + kind)
 
 
-def draw_relationships(plt, np, d, out):
-    path = d / "sv_presence.tsv.gz"
+def read_sites(np, path):
     with gzip.open(path, "rt") as fh:
         names = fh.readline().rstrip("\n").split("\t")[1].split(",")
         fh.readline()
-        car, mis = [], []
-        for line in fh:
-            f = line.rstrip("\n").split("\t")
-            car.append(int(f[5]))
-            mis.append(int(f[6]))
-    n = len(names)
-    X = np.array([[(c >> j) & 1 for j in range(n)] for c in car], dtype=float) if car else np.zeros((0, n))
-    M = np.array([[(m >> j) & 1 for j in range(n)] for m in mis], dtype=bool) if mis else np.zeros((0, n), dtype=bool)
-    order = sorted(range(n), key=lambda j: (names[j].split("_")[0], names[j]))
-    both = X.T @ X
-    sizes = X.sum(axis=0)
-    jac = both / np.maximum(sizes[:, None] + sizes[None, :] - both, 1)
-    nwk = neighbor_joining([names[j] for j in order], [[1 - jac[a, b] for b in order] for a in order])
-    (out / "nj_tree.nwk").write_text(nwk + "\n")
-    freq = np.where(M, np.nan, X)
-    mean = np.nanmean(np.where(M, np.nan, X), axis=1, keepdims=True) if len(X) else np.zeros((0, 1))
-    filled = np.where(M, mean, freq) - mean
-    u, s, vt = np.linalg.svd(filled.T, full_matrices=False) if len(X) else (np.zeros((n, 2)), np.ones(2), None)
-    pcs = u[:, :2] * s[:2]
-    share = s ** 2 / max((s ** 2).sum(), 1e-12)
-    fig, axes = plt.subplots(1, 2, figsize=(15, 6), gridspec_kw={"width_ratios": [1.2, 1], "wspace": 0.45})
-    im = axes[0].imshow(jac[np.ix_(order, order)], cmap="Blues", interpolation="nearest")
-    axes[0].set_xticks(range(n), [names[j] for j in order], rotation=90, fontsize=6)
-    axes[0].set_yticks(range(n), [names[j] for j in order], fontsize=6)
-    fig.colorbar(im, ax=axes[0], fraction=0.04).set_label("Jaccard similarity of SV alleles", fontsize=8)
+        rows = [[-1 if x == "." else int(x) for x in line.rstrip("\n").split("\t")[2].split(",")] for line in fh]
+    return names, np.array(rows, dtype=np.int16).reshape(-1, len(names))
+
+
+def mismatch(np, G):
+    n = G.shape[1]
+    D = np.zeros((n, n))
+    for i in range(n):
+        for j in range(i + 1, n):
+            both = (G[:, i] >= 0) & (G[:, j] >= 0)
+            D[i, j] = D[j, i] = float((G[both, i] != G[both, j]).mean()) if both.any() else 1.0
+    return D
+
+
+def draw_relationships(plt, np, d, out):
+    names, Gsv = read_sites(np, d / "sv_sites.tsv.gz")
+    _, Gsnv = read_sites(np, d / "snv_sites.tsv.gz")
+    order = sorted(range(len(names)), key=lambda j: (names[j].split("_")[0], j != 0, names[j]))
+    labels = [names[j] for j in order]
+    fig, axes = plt.subplots(1, 3, figsize=(21, 6.5), gridspec_kw={"wspace": 0.45})
+    for ax, (tag, G) in zip(axes[:2], (("SV units", Gsv), ("SNV leaves", Gsnv))):
+        D = mismatch(np, G) if len(G) else np.zeros((len(names), len(names)))
+        (out / "nj_tree_{}.nwk".format("sv" if tag.startswith("SV") else "snv")).write_text(
+            neighbor_joining(labels, [[D[a, b] for b in order] for a in order]) + "\n")
+        im = ax.imshow(D[np.ix_(order, order)], cmap="Blues_r", interpolation="nearest")
+        ax.set_xticks(range(len(labels)), labels, rotation=90, fontsize=6)
+        ax.set_yticks(range(len(labels)), labels, fontsize=6)
+        ax.set_title("{}: share of co-called sites with different alleles".format(tag), fontsize=9)
+        fig.colorbar(im, ax=ax, fraction=0.04)
+    cols = []
+    for k in range(Gsv.shape[0]):
+        for a in set(Gsv[k][Gsv[k] >= 0].tolist()):
+            col = np.where(Gsv[k] < 0, np.nan, (Gsv[k] == a).astype(float))
+            cols.append(np.where(np.isnan(col), np.nanmean(col), col))
+    X = np.array(cols).T if cols else np.zeros((len(names), 2))
+    X = X - X.mean(axis=0)
+    u, sv, _ = np.linalg.svd(X, full_matrices=False)
+    pcs, share = u[:, :2] * sv[:2], sv ** 2 / max((sv ** 2).sum(), 1e-12)
     species = sorted({nm.split("_")[0] for nm in names})
-    cols = plt.get_cmap("tab10")
     for k, sp in enumerate(species):
-        idx = [j for j in range(n) if names[j].startswith(sp + "_")]
-        axes[1].scatter(pcs[idx, 0], pcs[idx, 1], color=cols(k), label=sp, s=40)
-    axes[1].set_xlabel("PC1 ({:.1f}%)".format(100 * share[0]))
-    axes[1].set_ylabel("PC2 ({:.1f}%)".format(100 * share[1]) if len(share) > 1 else "PC2")
-    axes[1].legend(fontsize=7)
-    tidy(axes[1])
+        idx = [j for j in range(len(names)) if names[j].startswith(sp + "_")]
+        axes[2].scatter(pcs[idx, 0], pcs[idx, 1], color=plt.get_cmap("tab10")(k), label=sp, s=40)
+    axes[2].scatter(pcs[0, 0], pcs[0, 1], marker="*", s=200, facecolor="none", edgecolor="black", label="reference")
+    axes[2].set_xlabel("PC1 ({:.1f}%)".format(100 * share[0]))
+    axes[2].set_ylabel("PC2 ({:.1f}%)".format(100 * share[1]) if len(share) > 1 else "PC2")
+    axes[2].set_title("PCA of SV alleles", fontsize=9)
+    axes[2].legend(fontsize=7)
+    tidy(axes[2])
     save(plt, fig, out, "relationships")
 
 

@@ -1,4 +1,4 @@
-"""Tests for scripts/plot_landscape.py (rewritten 2026-12-02): draws from tables made by summarize_landscape.py on a
+"""Tests for scripts/plot_landscape.py (zip 024): draws from tables made by summarize_landscape.py on a
 small graph and VCF (skipped where matplotlib is not installed)."""
 import contextlib
 import importlib.util
@@ -41,8 +41,10 @@ class PlotTest(Fixture):
         figs = self.run / "landscape" / "s1" / "figures"
         pngs = sorted(p.stem for p in figs.glob("*.png"))
         self.assertEqual(pngs, sorted(["fig1c_composition", "fig3a_heatmap", "fig3b_types", "fig3c_lengths", "genomes", "spectrum",
-                                       "groups", "density_sv", "density_snv", "relationships"]))
-        self.assertTrue((figs / "nj_tree.nwk").read_text().strip().endswith(";"))
+                                       "groups", "groups_pairs", "density_sv", "density_snv", "density_indel", "relationships"]))
+        for tree in ("nj_tree_sv.nwk", "nj_tree_snv.nwk"):
+            text = (figs / tree).read_text().strip()
+            self.assertTrue(text.endswith(";") and "MZ_REF" in text)
         with self.assertRaises(SystemExit):
             self.plot("--go")
 
