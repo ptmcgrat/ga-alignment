@@ -17,6 +17,12 @@ overwritten, each figure as PNG (300 dpi) and PDF:
                      inversion dashed, the LG10 MSY marked
   relationships      allele-mismatch distance between genomes (the reference included) for SV units and SNV leaves,
                      and a PCA of SV alleles; also writes nj_tree_sv.nwk and nj_tree_snv.nwk
+  pca_individuals, pca_species   PCA of SV alleles (PC1-2, PC3-4) on one genome per family unit (FAMILIES: the first
+                     member kept) and on one genome per species (its RefSeq assembly)
+--only draws a subset of these (comma-separated: composition, sv, genomes, spectrum, groups, density, relationships,
+pca, units); --out-name names the new figures folder (default: figures).
+  relationships_units   the relationships figure on one genome per family unit (relatives left out), with
+                     nj_tree_sv_units.nwk and nj_tree_snv_units.nwk, to compare with the all-genome version
 Dry run by default; --go draws.
 """
 import argparse
@@ -43,6 +49,13 @@ LG.update({"NC_135187.1": "LG22", "NC_135188.1": "LG23"})
 INVERSIONS = {"LG2": (19.75, 43.56), "LG9": (14.92, 32.76), "LG10": (11.80, 29.91), "LG11": (8.30, 30.40),
               "LG13": (2.40, 23.12), "LG20": (19.62, 33.25)}
 W_LG5, MSY = (19.66, 26.73), ("LG10", 24.78, 24.98)
+# each species' RefSeq assembly (spec section 6, 2026-12-03)
+REPRESENTATIVES = ("MZ_NMK2024a", "AC_fAstCal68", "AS_Sanger", "CV_CV1m", "DT_005m", "MC_MC1m", "RC_006pf", "YH_YH1m")
+# family units, the member kept first (spec section 6): one fish assembled twice; the MC family; the lab's MZ siblings;
+# MZ_MZ4f and MZ_UMD2025 (close by distance; the records disagree); the farm-raised DT pair
+FAMILIES = (("AS_Sanger", "AS_SAMEA123396442"), ("MC_MC1m", "MC_MC2f", "MC_MC3m"), ("MZ_NMK2024a", "MZ_NMetZ"),
+            ("MZ_MZ4f", "MZ_UMD2025"), ("DT_005m", "DT_004f"))
+NOT_INDEPENDENT = tuple(g for family in FAMILIES for g in family[1:])
 
 
 def carrier_groups(n):
@@ -271,41 +284,88 @@ def mismatch(np, G):
     return D
 
 
-def draw_relationships(plt, np, d, out):
+def pca_scores(np, G, n):
+    """PCA of one-hot alleles (missing set to the allele's mean); returns scores for 4 PCs and each PC's share."""
+    cols = []
+    for k in range(G.shape[0]):
+        alleles = set(G[k][G[k] >= 0].tolist())
+        if len(alleles) < 2:
+            continue
+        for a in alleles:
+            col = np.where(G[k] < 0, np.nan, (G[k] == a).astype(float))
+            cols.append(np.where(np.isnan(col), np.nanmean(col), col))
+    X = np.array(cols).T if cols else np.zeros((n, 4))
+    X = X - X.mean(axis=0)
+    u, sv, _ = np.linalg.svd(X, full_matrices=False)
+    k = min(4, len(sv))
+    pcs = np.zeros((n, 4))
+    pcs[:, :k] = u[:, :k] * sv[:k]
+    share = np.zeros(4)
+    share[:k] = (sv ** 2 / max((sv ** 2).sum(), 1e-12))[:k]
+    return pcs, share
+
+
+def draw_pca(plt, np, d, out):
+    names, G = read_sites(np, d / "sv_sites.tsv.gz")
+    species = lambda n: n.split("_")[0]
+    reps = []
+    for sp in sorted({species(n) for n in names}):
+        members = [n for n in names if species(n) == sp]
+        reps.append(next((n for n in REPRESENTATIVES if n in members), members[0]))
+    sets = (("pca_individuals", [n for n in names if n not in NOT_INDEPENDENT], "one genome per independent individual"),
+            ("pca_species", reps, "one genome per species (its RefSeq assembly)"))
+    for fname, chosen, title in sets:
+        idx = [names.index(n) for n in chosen]
+        pcs, share = pca_scores(np, G[:, idx], len(idx))
+        fig, axes = plt.subplots(1, 2, figsize=(12, 5.5), gridspec_kw={"wspace": 0.3})
+        sps = sorted({species(n) for n in chosen})
+        for ax, (a, b) in zip(axes, ((0, 1), (2, 3))):
+            for k, sp in enumerate(sps):
+                j = [i for i, n in enumerate(chosen) if species(n) == sp]
+                ax.scatter(pcs[j, a], pcs[j, b], color=plt.get_cmap("tab10")(k), label=sp, s=45)
+            if names[0] in chosen:
+                r = chosen.index(names[0])
+                ax.scatter(pcs[r, a], pcs[r, b], marker="*", s=220, facecolor="none", edgecolor="black", label="reference")
+            ax.set_xlabel("PC{} ({:.1f}%)".format(a + 1, 100 * share[a]))
+            ax.set_ylabel("PC{} ({:.1f}%)".format(b + 1, 100 * share[b]))
+            tidy(ax)
+        axes[0].legend(fontsize=7)
+        fig.suptitle("PCA of SV alleles: {} ({} genomes)".format(title, len(chosen)), fontsize=10)
+        save(plt, fig, out, fname)
+
+
+def draw_relationships(plt, np, d, out, drop=(), suffix="", note=""):
     names, Gsv = read_sites(np, d / "sv_sites.tsv.gz")
     _, Gsnv = read_sites(np, d / "snv_sites.tsv.gz")
+    reference = names[0]
+    cols = [j for j, n in enumerate(names) if n not in drop]
+    names, Gsv, Gsnv = [names[j] for j in cols], Gsv[:, cols], Gsnv[:, cols]
     order = sorted(range(len(names)), key=lambda j: (names[j].split("_")[0], j != 0, names[j]))
     labels = [names[j] for j in order]
     fig, axes = plt.subplots(1, 3, figsize=(21, 6.5), gridspec_kw={"wspace": 0.45})
     for ax, (tag, G) in zip(axes[:2], (("SV units", Gsv), ("SNV leaves", Gsnv))):
         D = mismatch(np, G) if len(G) else np.zeros((len(names), len(names)))
-        (out / "nj_tree_{}.nwk".format("sv" if tag.startswith("SV") else "snv")).write_text(
+        (out / "nj_tree_{}{}.nwk".format("sv" if tag.startswith("SV") else "snv", suffix)).write_text(
             neighbor_joining(labels, [[D[a, b] for b in order] for a in order]) + "\n")
         im = ax.imshow(D[np.ix_(order, order)], cmap="Blues_r", interpolation="nearest")
         ax.set_xticks(range(len(labels)), labels, rotation=90, fontsize=6)
         ax.set_yticks(range(len(labels)), labels, fontsize=6)
         ax.set_title("{}: share of co-called sites with different alleles".format(tag), fontsize=9)
         fig.colorbar(im, ax=ax, fraction=0.04)
-    cols = []
-    for k in range(Gsv.shape[0]):
-        for a in set(Gsv[k][Gsv[k] >= 0].tolist()):
-            col = np.where(Gsv[k] < 0, np.nan, (Gsv[k] == a).astype(float))
-            cols.append(np.where(np.isnan(col), np.nanmean(col), col))
-    X = np.array(cols).T if cols else np.zeros((len(names), 2))
-    X = X - X.mean(axis=0)
-    u, sv, _ = np.linalg.svd(X, full_matrices=False)
-    pcs, share = u[:, :2] * sv[:2], sv ** 2 / max((sv ** 2).sum(), 1e-12)
+    pcs, share = pca_scores(np, Gsv, len(names))
     species = sorted({nm.split("_")[0] for nm in names})
     for k, sp in enumerate(species):
         idx = [j for j in range(len(names)) if names[j].startswith(sp + "_")]
         axes[2].scatter(pcs[idx, 0], pcs[idx, 1], color=plt.get_cmap("tab10")(k), label=sp, s=40)
-    axes[2].scatter(pcs[0, 0], pcs[0, 1], marker="*", s=200, facecolor="none", edgecolor="black", label="reference")
+    if reference in names:
+        r = names.index(reference)
+        axes[2].scatter(pcs[r, 0], pcs[r, 1], marker="*", s=200, facecolor="none", edgecolor="black", label="reference")
     axes[2].set_xlabel("PC1 ({:.1f}%)".format(100 * share[0]))
     axes[2].set_ylabel("PC2 ({:.1f}%)".format(100 * share[1]) if len(share) > 1 else "PC2")
-    axes[2].set_title("PCA of SV alleles", fontsize=9)
+    axes[2].set_title("PCA of SV alleles{}".format(note), fontsize=9)
     axes[2].legend(fontsize=7)
     tidy(axes[2])
-    save(plt, fig, out, "relationships")
+    save(plt, fig, out, "relationships" + suffix)
 
 
 def main(argv=None):
@@ -314,6 +374,8 @@ def main(argv=None):
     p.add_argument("--version", default="GR_v1")
     p.add_argument("--scratch", type=Path, default=DEFAULT_SCRATCH)
     p.add_argument("--tables", type=Path, help="a landscape tables folder (default: the newest)")
+    p.add_argument("--only", help="comma-separated figure groups to draw (default: all)")
+    p.add_argument("--out-name", default="figures", help="the new figures folder (default: %(default)s)")
     p.add_argument("--go", action="store_true")
     args = p.parse_args(argv)
     base = Path(args.scratch).expanduser() / "graph" / args.version / args.run / "landscape"
@@ -321,7 +383,7 @@ def main(argv=None):
     tables = args.tables or (found[-1] if found else None)
     if tables is None or not (Path(tables) / "genomes.tsv").exists():
         raise SystemExit("no finished landscape tables under {} (run summarize_landscape.py --go first)".format(base))
-    out = Path(tables) / "figures"
+    out = Path(tables) / args.out_name
     print("plot_landscape.py: {} -> {}".format(tables, out))
     if not args.go:
         print("Dry run: nothing has been drawn. Add --go to draw.")
@@ -334,13 +396,17 @@ def main(argv=None):
     import numpy as np
     out.mkdir()
     d = Path(tables)
-    draw_composition(plt, d, out)
-    draw_sv(plt, np, d, out)
-    draw_genomes(plt, d, out)
-    draw_spectrum(plt, d, out)
-    draw_groups(plt, d, out)
-    draw_density(plt, np, d, out)
-    draw_relationships(plt, np, d, out)
+    steps = {"composition": lambda: draw_composition(plt, d, out), "sv": lambda: draw_sv(plt, np, d, out),
+             "genomes": lambda: draw_genomes(plt, d, out), "spectrum": lambda: draw_spectrum(plt, d, out),
+             "groups": lambda: draw_groups(plt, d, out), "density": lambda: draw_density(plt, np, d, out),
+             "relationships": lambda: draw_relationships(plt, np, d, out), "pca": lambda: draw_pca(plt, np, d, out),
+             "units": lambda: draw_relationships(plt, np, d, out, NOT_INDEPENDENT, "_units", " (one genome per family unit)")}
+    wanted = args.only.split(",") if args.only else list(steps)
+    unknown = [w for w in wanted if w not in steps]
+    if unknown:
+        raise SystemExit("unknown figure groups: {} (choose from {})".format(", ".join(unknown), ", ".join(steps)))
+    for w in wanted:
+        steps[w]()
     print("figures: " + ", ".join(sorted(x.name for x in out.iterdir() if x.suffix == ".png")))
     return 0
 
