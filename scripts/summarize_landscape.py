@@ -8,6 +8,8 @@ variants/<run>.full.vcf.gz (the checked bubble file), twice; writes graph/<versi
   sv_types.tsv, sv_lengths.tsv, sv_heatmap.tsv   SV alleles by class; by length bin, carrier count and class; a seeded
                      sample of SV units with each genome's length difference and the unit's carrier count
   sv_sites.tsv.gz, snv_sites.tsv.gz   allele index of the reference genome and every genome-wide genome ('.' missing)
+  sites.tsv.gz       every counted site: SV units holding an SV allele and leaves holding SNV, indel or MNP alleles,
+                     with REF's span on the reference (0-based, half-open) and the kinds it carries (zip 026)
                      at each SV unit with an SV allele, and at each biallelic SNV leaf: input for the distances
   spectrum.tsv       non-reference alleles by kind (snv, indel, mnp, sv) and carrier count
   groups.tsv         per species, ecogroup and subradiation: alleles (reference allele included) carried by no genome
@@ -126,11 +128,11 @@ def specific(members, allg, kind, counter):
                 counter[(level, name, "fixed" if all(carried) else "private", kind)] += 1
 
 
-def variants(vcf, reference, wide, min_called, heatmap_n, seed, parents, large):
+def variants(vcf, reference, wide, min_called, heatmap_n, seed, parents, large, sites=None):
     rng = random.Random(seed)
     out = {"types": collections.Counter(), "lengths": collections.Counter(), "spectrum": collections.Counter(),
            "groups": collections.Counter(), "pairs": collections.Counter(), "windows": collections.Counter(),
-           "heat": [], "units": 0, "leaves": 0, "large": len(large)}
+           "heat": [], "units": 0, "leaves": 0, "large": len(large), "site_rows": 0}
     per, sv_sites, snv_sites, seen = {}, [], [], 0
     with gzip.open(vcf, "rt") as fh:
         for line in fh:
@@ -167,6 +169,12 @@ def variants(vcf, reference, wide, min_called, heatmap_n, seed, parents, large):
             allg = [0] + gts            # the reference genome carries REF
             window = (f[0], (int(f[1]) - 1) // 1_000_000)
             gt_text = ",".join("." if g is None else str(g) for g in allg)
+            has_sv = unit and any(c in SV for c in classes[1:])
+            small_kinds = [k for k in ("snv", "indel", "mnp") if leaf and k in classes[1:]]
+            if sites is not None and (has_sv or small_kinds):
+                start = int(f[1]) - 1
+                sites.write("{}\t{}\t{}\t{}\n".format(f[0], start, start + len(ref), ",".join((["sv"] if has_sv else []) + small_kinds)))
+                out["site_rows"] += 1
             if unit and any(c in SV for c in classes[1:]):
                 out["units"] += 1
                 out["windows"][window + ("sv",)] += 1
@@ -256,8 +264,14 @@ def main(argv=None):
         raise SystemExit("{} exists (nothing is overwritten)".format(out))
     comp, total = composition(svgfa)
     parents, large = scan_structure(vcf)
-    res, names, per, sv_sites, snv_sites = variants(vcf, samples[0], set(wide), args.min_called, args.heatmap, args.seed, parents, large)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_sites = out.parent / ".{}.sites.tsv.gz".format(stamp)
+    with gzip.open(tmp_sites, "wt") as sites:
+        sites.write("#sites: SV units holding an SV allele and leaves holding SNV, indel or MNP alleles; "
+                    "start and end are REF's span on the reference, 0-based and half-open\nchrom\tstart\tend\tkinds\n")
+        res, names, per, sv_sites, snv_sites = variants(vcf, samples[0], set(wide), args.min_called, args.heatmap, args.seed, parents, large, sites)
     out.mkdir(parents=True)
+    tmp_sites.rename(out / "sites.tsv.gz")
     pafkit.write_tsv(out / "composition.tsv", ["genome", "rank", "segments", "bp", "percent"], comp)
     pafkit.write_tsv(out / "genomes.tsv", ["genome", "called_units", "called_leaves"] + list(CLASSES),
                      [dict({"genome": n, "called_units": per[n]["called_units"], "called_leaves": per[n]["called_leaves"]}, **{c: per[n][c] for c in CLASSES}) for n in names])

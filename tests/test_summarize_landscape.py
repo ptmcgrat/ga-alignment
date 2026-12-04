@@ -105,6 +105,17 @@ class LandscapeTest(Fixture):
         with gzip.open(d / "snv_sites.tsv.gz", "rt") as fh:
             self.assertEqual(len(fh.read().splitlines()), 4)
 
+    def test_sites_table(self):
+        code, out, d = self.main("--go")
+        with gzip.open(d / "sites.tsv.gz", "rt") as fh:
+            lines = fh.read().splitlines()
+        self.assertTrue(lines[0].startswith("#sites"))
+        self.assertEqual(lines[1], "chrom\tstart\tend\tkinds")
+        self.assertEqual([tuple(x.split("\t")[1:]) for x in lines[2:]],
+                         [("9", "10", "snv"), ("19", "20", "sv"), ("29", "112", "sv"), ("199", "279", "sv"), ("204", "205", "snv"),
+                          ("1004", "1005", "sv"), ("1001499", "1001501", "indel"), ("1001599", "1001601", "mnp")])
+        self.assertEqual([p.name for p in (self.run / "landscape").iterdir()], ["s1"])     # no temporary file left behind
+
     def test_rules(self):
         self.assertEqual([sl.allele_class("A", "A" + "C" * 60), sl.allele_class("AC", "T" + "G" * 70), sl.allele_class("G" * 80, "G"),
                           sl.allele_class("ACGT" * 20, "TT"), sl.allele_class("T" + CORE + "C", "T" + CORE.translate(sl.COMP)[::-1] + "C"),
