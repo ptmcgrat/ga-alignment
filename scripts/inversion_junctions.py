@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inversion junctions: the breakpoint package, stage 1 of inversion formation (spec section 5, item 11; zip 030).
+"""Inversion junctions: the breakpoint package, stage 1 of inversion formation (spec section 5, item 11; zips 030, 031).
 
 Evidence per assembly for project 2b, not calls: 2a does not call breakpoints or arrangements (spec section 1), and
 deciding between assembly error and biology is 2b's (section 5). Reference coordinates are 0-based and half-open, as
@@ -28,18 +28,26 @@ in PAF; published intervals are as given in Supplementary file 4.
                and by species. Whether a shared junction means one origin is for stage 2
   graph        each breakpoint against the assembly's interval in the newest graph check of --graph-run, within
                --breakpoint-tolerance bp
-  standard     assemblies without a junction at a breakpoint: whether one alignment spans the carriers' positions
+  standard     assemblies without a junction at a breakpoint: whether one alignment spans the junctions' positions
                (+- --pad bp), with the substitutions, indels and N bases there, from the cs tags
-  repeats      self-homology maps (minimap2 -c -DP -k19 -w19 -m200, the cookbook's) of the breakpoint regions (+-
-               --map-flank bp) in the reference and the --standard assemblies (the standard arrangement), and in one
-               carrier per family unit (around its junctions); repeats between regions (inverted or direct) and
-               within them; dot plots
+  repeats      self-homology maps, the cookbook's recipe exactly (minimap2 -DP -k19 -w19 -m200: chaining only, so
+               coordinates are approximate and a hit's matching bases are those in exact seeds, its seed cover, not
+               its identity), of the breakpoint regions (+- --map-flank bp) in the reference and the --standard
+               assemblies (the standard arrangement), and in every assembly with a junction, around its junctions
+               (junctions closer than 2 x --map-flank share one region, so no two regions overlap). Repeats between
+               regions (inverted or direct), and within a region where a copy lies at a breakpoint or junction (the
+               rest are counted). For pairs between regions with both copies at their marks, the --pair-limit longest
+               per map, the two copies are aligned base by base (the same options with -c) for their identity.
+               Dot plots. The maps run --max-jobs at a time
+  maps         each map's regions, bases, hits, rows and seconds, or why it stopped
   candidates   LG15 and LG22, for 2b: the junctions found, N bases near them, their distance to the sequence ends,
                whether the inverted stretch runs to a chromosome or sequence end, and the submitter
 
-Before anything is read, a self-test checks that the installed minimap2 takes these options and finds a known inverted
-copy. Writes <scratch>/pairwise/<version>/junctions/<UTC stamp>/ and never overwrites. A dry run unless --go.
-Exit status: 0 when every assembly was processed, 1 if any failed, 2 if it refused to start.
+Every minimap2 call is stopped after --minimap2-timeout seconds and reported. Before anything is read, a self-test
+checks that the installed minimap2 takes these options: it must find a known inverted copy, align it base by base, and
+place a piece back on its sequence. Writes <scratch>/pairwise/<version>/junctions/<UTC stamp>/ and never overwrites. A
+dry run unless --go. Exit status: 0 when every assembly and map was processed, 1 if any failed or was stopped, 2 if
+it refused to start.
 """
 
 import argparse
@@ -71,6 +79,7 @@ NOTES = {("YH_YH1m", "LG10"): "LG10 is an X/Y mosaic in this male (heterozygous,
 PILOT = ("YH_YH1m", ("2", "11a", "9", "13", "20a"))     # read these first (spec section 6, 2026-12-08)
 SP_KEYS = ("min_identity", "min_block", "min_contig", "min_segment", "max_jump", "call_fraction", "min_background",
            "min_interior", "flank_window", "breakpoint_tolerance")
+PLOT_HITS = 20_000  # the longest hits drawn per dot-plot panel
 _REF = {}          # the reference's unit chromosomes; filled before the workers start, which read it
 
 
@@ -86,13 +95,6 @@ def family_of(assembly):
         if assembly in family:
             return family[0]
     return assembly
-
-
-def family_rank(assembly):
-    for family in pl.FAMILIES:
-        if assembly in family:
-            return family.index(assembly)
-    return 0
 
 
 def read_sequences(path, names):
@@ -149,15 +151,22 @@ def fmt_range(lo, hi):
     return "{}".format(lo) if lo == hi else "{}-{}".format(lo, hi)
 
 
+class TimedOut(RuntimeError):
+    """A minimap2 call stopped after the time limit."""
+
+
 class Minimap2:
     """minimap2 2.31 as the project pins it. Options: -cx asm5 --cs as for the pairwise runs (README, cookbook); -P
-    outputs all chains (cookbook); -DP -k19 -w19 -m200 is the cookbook's self-homology map, here with base-level
-    alignment (-c), which the cookbook says is fast for small sequences."""
+    outputs all chains (cookbook). The self-homology map is the cookbook's recipe exactly, -DP -k19 -w19 -m200,
+    without base-level alignment: the cookbook advises against -c with -P on large inputs ("base-alignment is slow"),
+    and zip 030's maps with -c took up to 25 minutes, one over 90, on 1 Mb of breakpoint regions. Base-level alignment
+    (-c with the same options) is kept for two repeat copies at a time. Every call can be stopped after a time limit."""
     REALIGN = ["-cx", "asm5", "--cs", "-P"]
-    SELFMAP = ["-c", "-DP", "-k19", "-w19", "-m200"]
+    SELFMAP = ["-DP", "-k19", "-w19", "-m200"]
+    PAIRMAP = ["-c"] + SELFMAP
 
-    def __init__(self, exe="minimap2", threads=1):
-        self.exe, self.threads = exe, max(1, int(threads or 1))
+    def __init__(self, exe="minimap2", threads=1, timeout=None):
+        self.exe, self.threads, self.timeout = exe, max(1, int(threads or 1)), timeout
 
     def version(self):
         return self.run(["--version"]).strip()
@@ -168,9 +177,15 @@ class Minimap2:
     def selfmap(self, fasta):
         return self.run(self.SELFMAP + ["-t", str(self.threads), str(fasta), str(fasta)])
 
+    def pairmap(self, fasta):
+        return self.run(self.PAIRMAP + ["-t", str(self.threads), str(fasta), str(fasta)])
+
     def run(self, args):
-        proc = subprocess.run([self.exe] + [str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True)
+        try:
+            proc = subprocess.run([self.exe] + [str(a) for a in args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            raise TimedOut("stopped after {} s".format(self.timeout))
         if proc.returncode != 0:
             raise RuntimeError("{} exited with {}: {}".format(self.exe, proc.returncode, proc.stderr.strip()[-400:]))
         return proc.stdout
@@ -178,21 +193,26 @@ class Minimap2:
 
 def self_test(mm, work):
     """Does the installed minimap2 take this script's options and find what they are for? A 500 bp repeat and its
-    inverted copy 2 kb apart (the self-homology map), and a 2.8 kb piece placed back on its sequence (the realignment)."""
+    inverted copy 2 kb apart (the self-homology map); the two copies aligned base by base (the pair alignment); and a
+    2.8 kb piece placed back on its sequence (the realignment)."""
     import random
     rnd = random.Random(2026)
     seq = lambda n: bytes(rnd.choice(b"ACGT") for _ in range(n))
     r = seq(500)
     t = seq(2000) + r + seq(2000) + pafkit.revcomp(r) + seq(2000)
     work.mkdir(parents=True, exist_ok=True)
-    fasta, query = work / "selftest.fa", work / "selftest_query.fa"
+    fasta, pair, query = work / "selftest.fa", work / "selftest_pair.fa", work / "selftest_query.fa"
     write_fasta(fasta, [("t", t)])
+    write_fasta(pair, [("a", r), ("b", pafkit.revcomp(r))])
     write_fasta(query, [("w", t[1000:3800])])
     inv = [h for h in parse_hits(mm.selfmap(fasta)) if h["strand"] == "-" and h["block"] >= 400]
+    two = [h for h in parse_hits(mm.pairmap(pair)) if h["strand"] == "-" and h["qname"] != h["tname"] and h["block"] >= 450]
+    ident = max(h["matches"] / h["block"] for h in two) if two else 0
     fwd = [h for h in parse_hits(mm.realign(fasta, query)) if h["strand"] == "+" and h["ts"] <= 1050 and h["te"] >= 3750]
-    text = "inverted copy {}; realignment {}".format(
-        "found ({} bp)".format(max(h["block"] for h in inv)) if inv else "NOT FOUND", "found" if fwd else "NOT FOUND")
-    return bool(inv and fwd), text
+    text = "inverted copy {}; pair alignment {}; realignment {}".format(
+        "found ({} bp)".format(max(h["block"] for h in inv)) if inv else "NOT FOUND",
+        "identity {:.3f}".format(ident) if two else "NOT FOUND", "found" if fwd else "NOT FOUND")
+    return bool(inv and two and ident >= 0.99 and fwd), text
 
 
 def parse_hits(text):
@@ -504,8 +524,8 @@ def _pass1(task):
     units, bps, tname_of = task["units"], task["bps"], task["tname_of"]
     primary, totals, elsewhere, secondary = read_pass1(task["paf"], set(tname_of.values()), p)
     res = {"assembly": asm, "error": None, "calls": [], "junctions": [], "local": [], "fasta": [], "inserted": [],
-           "regions": collections.defaultdict(list), "candidates": []}
-    found = []
+           "regions": {}, "candidates": []}
+    found, marks = [], collections.defaultdict(list)
     for chrom in sorted({u["chromosome"] for u in units}):
         tname = tname_of[chrom]
         blocks = chromosome_blocks(primary, totals, tname, p)
@@ -561,13 +581,10 @@ def _pass1(task):
                 row.update(secondary_at_junction=n_sec, secondary_targets=sec)
                 gap_lo, gap_hi = min(j["a"]["qe"], j["b"]["qs"]), max(j["a"]["qe"], j["b"]["qs"])
                 row["elsewhere_in_gap"] = near_list(elsewhere.get(j["query"], []), gap_lo, gap_hi)[1] if gap_hi > gap_lo else ""
-                m = cfg["map_flank"]
-                c0, c1 = max(0, lo - m), min(len(qseq), hi + m)
-                res["regions"][chrom].append({"name": row["label"], "sequence": j["query"], "start": c0, "end": c1,
-                                              "orientation": "+", "mark": (lo - c0, hi - c0), "seq": qseq[c0:c1]})
+                marks[chrom].append((j["query"], lo, hi, row["label"]))
         res["junctions"].append(row)
     shutil.rmtree(work, ignore_errors=True)
-    res["regions"] = dict(res["regions"])
+    res["regions"] = {chrom: junction_regions(ms, seqs, cfg["map_flank"]) for chrom, ms in marks.items()}
     return res
 
 
@@ -870,26 +887,76 @@ def _pass2(task):
             continue
         a, b = max(0, q1 - m), min(len(qseq), q2 + 1 + m)
         seq = qseq[a:b]
+        marks = []
+        for lo, hi in c["marks"]:
+            p1, p2 = sorted((lift(r, lo), lift(r, hi)))
+            marks.append((b - (p2 + 1), b - p1) if r["strand"] == "-" else (p1 - a, p2 + 1 - a))
         if r["strand"] == "-":                 # shown in the reference's orientation
             seq = pafkit.revcomp(seq)
-            mark = (b - (q2 + 1), b - q1)
-        else:
-            mark = (q1 - a, q2 + 1 - a)
         out["regions"][c["chromosome"]].append({"name": c["name"], "sequence": r["qname"], "start": a, "end": b,
-                                                "orientation": r["strand"], "mark": mark, "seq": seq})
+                                                "orientation": r["strand"], "marks": sorted(marks), "seq": seq})
     out["regions"] = dict(out["regions"])
     return out
 
 
 # ---------------------------------------------------------------- self-homology maps
 
-def mark_distance(mark, s, e):
-    lo, hi = mark
-    if e <= lo:
-        return lo - e
-    if s >= hi:
-        return s - hi
-    return 0
+def map_centers(marks, gap, chrom, tname):
+    """The reference's map regions on one chromosome: marks (lo, hi, breakpoint) within gap bp of each other share
+    one, so that no two regions overlap; each is named by its breakpoints ('#n' where a name repeats)."""
+    groups = []
+    for lo, hi, bp in sorted(marks):
+        if groups and lo - groups[-1]["hi"] <= gap:
+            g = groups[-1]
+            g["marks"].append((lo, hi))
+            g["hi"] = max(g["hi"], hi)
+            if bp not in g["bps"]:
+                g["bps"].append(bp)
+        else:
+            groups.append({"lo": lo, "hi": hi, "marks": [(lo, hi)], "bps": [bp]})
+    return unique_names([{"name": "+".join(g["bps"]), "chromosome": chrom, "tname": tname, "lo": g["lo"], "hi": g["hi"],
+                          "marks": sorted(set(g["marks"]))} for g in groups])
+
+
+def junction_regions(marks, seqs, flank):
+    """An assembly's map regions on one chromosome. Per sequence, junctions (query, lo, hi, label) within 2 x flank bp
+    of each other share one region, so that no two regions overlap: flank bp beyond the outermost, each junction a
+    mark. Named by the first junction's label, '+n' for n more ('#n' where a name repeats)."""
+    by_query = collections.defaultdict(list)
+    for q, lo, hi, label in marks:
+        by_query[q].append((lo, hi, label))
+    out = []
+    for q in sorted(by_query):
+        qseq, groups = seqs[q], []
+        for lo, hi, label in sorted(by_query[q]):
+            if groups and lo - groups[-1]["hi"] <= 2 * flank:
+                g = groups[-1]
+                g["marks"].append((lo, hi))
+                g["labels"].append(label)
+                g["hi"] = max(g["hi"], hi)
+            else:
+                groups.append({"lo": lo, "hi": hi, "marks": [(lo, hi)], "labels": [label]})
+        for g in groups:
+            c0, c1 = max(0, g["lo"] - flank), min(len(qseq), g["hi"] + flank)
+            more = len(g["labels"]) - 1
+            out.append({"name": g["labels"][0] + ("+{}".format(more) if more else ""), "sequence": q, "start": c0,
+                        "end": c1, "orientation": "+", "labels": g["labels"],
+                        "marks": [(a - c0, b - c0) for a, b in g["marks"]], "seq": qseq[c0:c1]})
+    return unique_names(out)
+
+
+def unique_names(regions):
+    seen, k = collections.Counter(r["name"] for r in regions), collections.Counter()
+    for r in regions:
+        if seen[r["name"]] > 1:
+            k[r["name"]] += 1
+            r["name"] = "{}#{}".format(r["name"], k[r["name"]])
+    return regions
+
+
+def mark_distance(marks, s, e):
+    """Distance from [s, e) to the nearest mark; 0 where they touch or overlap."""
+    return min((lo - e if e <= lo else s - hi if s >= hi else 0) for lo, hi in marks)
 
 
 def genome_span(region, s, e):
@@ -899,8 +966,10 @@ def genome_span(region, s, e):
 
 
 def classify_repeats(hits, regions, near):
+    """Rows for repeats between regions (inverted or direct), and for repeats within a region (local) with a copy at a
+    mark; each pair once. Returns the rows and the number of local repeats away from the marks."""
     by_name = {r["name"]: r for r in regions}
-    rows, seen = [], set()
+    rows, seen, elsewhere = [], set(), 0
     for h in hits:
         a, b = (h["qname"], h["qs"], h["qe"]), (h["tname"], h["ts"], h["te"])
         if a == b or h["qname"] not in by_name or h["tname"] not in by_name:
@@ -910,65 +979,130 @@ def classify_repeats(hits, regions, near):
             continue
         seen.add(key)
         (n1, s1, e1), (n2, s2, e2) = key[0], key[1]
-        d1 = mark_distance(by_name[n1]["mark"], s1, e1)
-        d2 = mark_distance(by_name[n2]["mark"], s2, e2)
+        d1 = mark_distance(by_name[n1]["marks"], s1, e1)
+        d2 = mark_distance(by_name[n2]["marks"], s2, e2)
+        at = "both" if d1 <= near and d2 <= near else "one" if min(d1, d2) <= near else "neither"
+        if n1 == n2 and at == "neither":
+            elsewhere += 1
+            continue
         if n1 != n2:
             cls = "inverted repeat" if h["strand"] == "-" else "direct repeat"
         else:
             cls = "local repeat, inverted" if h["strand"] == "-" else "local repeat, direct"
-        at = "both" if d1 <= near and d2 <= near else "one" if min(d1, d2) <= near else "neither"
         rows.append({"region1": n1, "copy1": genome_span(by_name[n1], s1, e1), "distance1": d1,
                      "region2": n2, "copy2": genome_span(by_name[n2], s2, e2), "distance2": d2,
-                     "strand": h["strand"], "length": max(e1 - s1, e2 - s2), "identity": "{:.3f}".format(h["matches"] / h["block"]) if h["block"] else "",
-                     "class": cls, "at_marks": at})
-    return rows
+                     "strand": h["strand"], "length": max(e1 - s1, e2 - s2),
+                     "seed_cover": "{:.3f}".format(h["matches"] / h["block"]) if h["block"] else "",
+                     "identity": "", "pair": "", "class": cls, "at_marks": at, "_copies": ((n1, s1, e1), (n2, s2, e2))})
+    return rows, elsewhere
 
 
-def selfmap(regions, mm, work):
+def pair_identity(row, by_name, mm, work):
+    """A repeat's two copies aligned base by base: (identity, what happened)."""
+    (n1, s1, e1), (n2, s2, e2) = row["_copies"]
+    work.mkdir(parents=True, exist_ok=True)
+    fasta = work / "pair.fa"
+    write_fasta(fasta, [("copy1", by_name[n1]["seq"][s1:e1]), ("copy2", by_name[n2]["seq"][s2:e2])])
+    try:
+        hits = parse_hits(mm.pairmap(fasta))
+    except TimedOut as err:
+        return "", str(err)
+    except RuntimeError as err:
+        return "", "failed: {}".format((str(err).splitlines() or [""])[0][:120])
+    two = [h for h in hits if h["qname"] != h["tname"] and h["strand"] == row["strand"] and h["block"]]
+    if not two:
+        return "", "no alignment"
+    h = max(two, key=lambda x: x["block"])
+    return "{:.3f}".format(h["matches"] / h["block"]), "aligned {:,} bp".format(h["block"])
+
+
+def map_worker(task):
+    """One self-homology map: one arrangement's regions on one chromosome. Never raises: a stopped or failed map is
+    reported in its row."""
+    started = time.time()
+    regions = task["regions"]
+    out = {"chromosome": task["chromosome"], "arrangement": task["kind"], "assembly": task["assembly"],
+           "regions": len(regions), "bases": sum(len(r["seq"]) for r in regions), "hits": "", "rows": "",
+           "local_elsewhere": "", "pairs_aligned": "", "status": "", "seconds": "", "repeats": [], "plot": [],
+           "error": None}
+    try:
+        _map_worker(task, out)
+    except TimedOut as err:
+        out.update(status=str(err), error="minimap2 {}".format(err))
+    except Exception:
+        out.update(status="failed", error=traceback.format_exc())
+    out["seconds"] = round(time.time() - started, 1)
+    return out
+
+
+def _map_worker(task, out):
+    regions, mm, work = task["regions"], task["mm"], Path(task["work"])
     work.mkdir(parents=True, exist_ok=True)
     fasta = work / "regions.fa"
     write_fasta(fasta, [(r["name"], r["seq"]) for r in regions])
-    return parse_hits(mm.selfmap(fasta))
+    hits = parse_hits(mm.selfmap(fasta))
+    rows, elsewhere = classify_repeats(hits, regions, task["near"])
+    by_name = {r["name"]: r for r in regions}
+    todo = sorted((r for r in rows if r["region1"] != r["region2"] and r["at_marks"] == "both"), key=lambda r: -r["length"])
+    for k, r in enumerate(todo):
+        if k < task["pair_limit"]:
+            r["identity"], r["pair"] = pair_identity(r, by_name, mm, work / "pair{}".format(k))
+        else:
+            r["pair"] = "not aligned (beyond the {} longest)".format(task["pair_limit"])
+    for r in rows:
+        del r["_copies"]
+    longest = sorted((h for h in hits if h["qname"] in by_name and h["tname"] in by_name), key=lambda h: -h["block"])
+    out.update(hits=len(hits), rows=len(rows), local_elsewhere=elsewhere, status="done", repeats=rows,
+               pairs_aligned=sum(1 for r in todo if r["identity"]),
+               plot=[(h["qname"], h["qs"], h["qe"], h["tname"], h["ts"], h["te"], h["strand"]) for h in longest[:PLOT_HITS]])
+    shutil.rmtree(work, ignore_errors=True)
 
 
 def plot_maps(path, chrom, panels):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
     cols = min(4, len(panels))
     rows = (len(panels) + cols - 1) // cols
     fig, axes = plt.subplots(rows, cols, figsize=(3.6 * cols, 3.6 * rows), squeeze=False)
     for ax in axes.flat[len(panels):]:
         ax.axis("off")
-    for ax, (title, regions, hits) in zip(axes.flat, panels):
+    for ax, (title, regions, res) in zip(axes.flat, panels):
         offset, total = {}, 0
         for r in regions:
             offset[r["name"]] = total
             total += len(r["seq"])
-        for h in hits:
-            if h["qname"] not in offset or h["tname"] not in offset:
-                continue
-            x0, x1 = offset[h["tname"]] + h["ts"], offset[h["tname"]] + h["te"]
-            y0, y1 = offset[h["qname"]] + h["qs"], offset[h["qname"]] + h["qe"]
-            if h["strand"] == "-":
-                y0, y1 = y1, y0
-            ax.plot([x0, x1], [y0, y1], color="#2b6cb0" if h["strand"] == "+" else "#c53030", lw=1.2)
+        segs = {"+": [], "-": []}
+        for qn, qs, qe, tn, ts, te, strand in res["plot"]:
+            y0, y1 = (offset[qn] + qs, offset[qn] + qe) if strand == "+" else (offset[qn] + qe, offset[qn] + qs)
+            segs[strand].append([(offset[tn] + ts, y0), (offset[tn] + te, y1)])
+        for strand, colour in (("+", "#2b6cb0"), ("-", "#c53030")):
+            if segs[strand]:
+                ax.add_collection(LineCollection(segs[strand], colors=colour, linewidths=1.0))
         for r in regions:
             o = offset[r["name"]]
             for v in (o, o + len(r["seq"])):
                 ax.axvline(v, color="#999999", lw=0.5)
                 ax.axhline(v, color="#999999", lw=0.5)
-            m = o + (r["mark"][0] + r["mark"][1]) / 2
-            ax.axvline(m, color="black", lw=0.6, ls="--")
-            ax.axhline(m, color="black", lw=0.6, ls="--")
+            for lo, hi in r["marks"]:
+                ax.axvline(o + (lo + hi) / 2, color="black", lw=0.5, ls="--")
+                ax.axhline(o + (lo + hi) / 2, color="black", lw=0.5, ls="--")
         ax.plot([0, total], [0, total], color="#dddddd", lw=0.5, zorder=0)
         ax.set_xlim(0, total)
         ax.set_ylim(total, 0)
         ax.set_xticks([offset[r["name"]] + len(r["seq"]) / 2 for r in regions])
         ax.set_xticklabels([r["name"] for r in regions], fontsize=6, rotation=30)
         ax.set_yticks([])
-        ax.set_title(title, fontsize=8)
-    fig.suptitle("{}: self-homology around the breakpoints (blue direct, red inverted; dashed: breakpoints or junctions)".format(chrom), fontsize=9)
+        if res["status"] != "done":
+            note = " ({})".format(res["status"])
+        elif res["hits"] > len(res["plot"]):
+            note = " (longest {:,} of {:,} hits)".format(len(res["plot"]), res["hits"])
+        else:
+            note = ""
+        ax.set_title(title + note, fontsize=8)
+    fig.suptitle("{}: self-homology around the breakpoints (blue direct, red inverted; dashed: breakpoints or "
+                 "junctions)".format(chrom), fontsize=9)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -1029,7 +1163,7 @@ def write_summary(path, ctx):
                    [[g["label"], g["group"], g["assemblies"], g["families"], g["species"], g["side1"], g["side2"], g["classes"],
                      g["nearest_group"]] for g in groups])
     lines += ["", "## The standard arrangement at the breakpoints", "",
-              "Assemblies with no junction at a breakpoint: is the carriers' position spanned by one alignment?", ""]
+              "Assemblies with no junction at a breakpoint: are the other assemblies' junction positions spanned by one alignment?", ""]
     trows = []
     by_w = collections.defaultdict(list)
     for s in std:
@@ -1039,8 +1173,24 @@ def write_summary(path, ctx):
         ind = sorted({"{} {}".format(s["assembly"], s["indels"]) for s in ss if s["spanned"] == "yes" and s["indels"] != "none"})
         trows.append([bp, cl, win, sum(s["spanned"] == "yes" for s in ss), ", ".join(notspan) or "none", "; ".join(ind)[:400] or "none"])
     lines += table(["breakpoint", "cluster", "window", "spanned", "not spanned", "indels in the window"], trows)
+    maps = ctx["maps"]
+    done = [x for x in maps if x["status"] == "done"]
+    lines += ["", "## Self-homology maps", "",
+              "{} of {} maps done; each minimap2 call is stopped after {} s.".format(len(done), len(maps), ctx["timeout"]), ""]
+    notdone = [x for x in maps if x["status"] != "done"]
+    if notdone:
+        lines += ["Not done (their inputs are in `stopped_maps/`):", ""]
+        lines += table(["chromosome", "arrangement", "assembly", "regions", "bases", "status", "seconds"],
+                       [[x["chromosome"], x["arrangement"], x["assembly"], x["regions"], x["bases"], x["status"],
+                         x["seconds"]] for x in notdone])
+        lines += [""]
+    slow = sorted(done, key=lambda x: -x["seconds"])[:5]
+    lines += ["The slowest: " + ("; ".join("{} {} {}, {:,} bp, {} s".format(x["chromosome"], x["arrangement"], x["assembly"],
+                                                                         x["bases"], x["seconds"]) for x in slow) or "none")]
     lines += ["", "## Repeats at the breakpoints (self-homology maps)", "",
-              "Pairs with both copies within {:,} bp of their breakpoints or junctions.".format(ctx["near"]), ""]
+              "Approximate (the cookbook's map, without base-level alignment); seed cover is not identity. Identity comes "
+              "from aligning the two copies base by base, for pairs between regions with both copies within {:,} bp of "
+              "their breakpoints or junctions (the {} longest per map).".format(ctx["near"], ctx["pair_limit"]), ""]
     trows = []
     by_map = collections.defaultdict(list)
     for r in reps:
@@ -1052,8 +1202,10 @@ def write_summary(path, ctx):
         loc = [r for r in both if r["class"].startswith("local")]
         best = max(inv, key=lambda r: int(r["length"]), default=None)
         trows.append([chrom, arr, asm, len(rs), len(inv), len(dirr), len(loc),
-                      "{} bp, identity {}".format(best["length"], best["identity"]) if best else ""])
-    lines += table(["chromosome", "arrangement", "assembly", "pairs", "inverted at both", "direct at both", "local at mark",
+                      "{} bp, {}".format(best["length"], "identity {}".format(best["identity"]) if best["identity"]
+                                         else "seed cover {} ({})".format(best["seed_cover"], best["pair"] or "not aligned"))
+                      if best else ""])
+    lines += table(["chromosome", "arrangement", "assembly", "rows", "inverted at both", "direct at both", "local at mark",
                     "longest inverted at both"], trows)
     lines += ["", "## Candidates (evidence for 2b)", ""]
     lines += table(["candidate", "assembly", "call", "junctions", "nearest sequence end", "inverted stretch reaches", "submitter"],
@@ -1116,10 +1268,14 @@ def parse_args(argv):
     a.add_argument("--near-n", type=int, default=1_000, help="N bases counted within this distance of a junction")
     a.add_argument("--share-tolerance", type=int, default=0, help="sides this far apart still count as shared "
                                                                      "(default: %(default)s, the homology intervals must overlap)")
-    a.add_argument("--cluster-gap", type=int, default=50_000, help="carriers' positions this far apart are separate clusters")
+    a.add_argument("--cluster-gap", type=int, default=50_000, help="junction positions this far apart are separate clusters")
     a.add_argument("--pad", type=int, default=1_000, help="padding of the standard-arrangement window")
     a.add_argument("--map-flank", type=int, default=50_000, help="each side of a breakpoint in the self-homology maps")
     a.add_argument("--near", type=int, default=1_000, help="a repeat copy within this distance is at its breakpoint")
+    a.add_argument("--pair-limit", type=int, default=50, help="pairs aligned base by base per map, the longest first "
+                                                                  "(default: %(default)s)")
+    a.add_argument("--minimap2-timeout", type=int, default=600, help="seconds before a minimap2 call is stopped "
+                                                                         "(default: %(default)s)")
     a.add_argument("--end-distance", type=int, default=100_000, help="a stretch this close to an end reaches it")
     a.add_argument("--fasta-flank", type=int, default=2_000)
     a.add_argument("--standard", action="append", help="standard-arrangement assemblies mapped beside the reference "
@@ -1174,6 +1330,8 @@ def main(argv=None, deps=None, mm=None, now=None):
         print("minimap2: {}".format(shutil.which(args.minimap2) or "NOT FOUND (activate ga-alignment)"))
         print("  realignment:          minimap2 {} -t {} regions.fa window.fa".format(" ".join(Minimap2.REALIGN), threads))
         print("  self-homology map:    minimap2 {} -t {} regions.fa regions.fa".format(" ".join(Minimap2.SELFMAP), threads))
+        print("  two repeat copies:    minimap2 {} -t {} pair.fa pair.fa".format(" ".join(Minimap2.PAIRMAP), threads))
+        print("  each call stopped after {} s".format(args.minimap2_timeout))
         for r in rows:
             print("  {:<24} {}".format(r["query_id"], r["paf"]))
         print("Dry run: nothing has been read or written. Add --go to write\n  {}".format(outdir))
@@ -1183,7 +1341,7 @@ def main(argv=None, deps=None, mm=None, now=None):
         return 2
     started = time.time()
     deps = deps or load_deps()
-    mm = mm or Minimap2(args.minimap2, threads)
+    mm = mm or Minimap2(args.minimap2, threads, args.minimap2_timeout)
     mm_version = mm.version()
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -1214,6 +1372,8 @@ def main(argv=None, deps=None, mm=None, now=None):
     good = [r for r in res1 if not r.get("error")]
     calls = [c for r in good for c in r["calls"]]
     jrows = [j for r in good for j in r["junctions"]]
+    errors += [("realignment {} {} {}".format(j["assembly"], j["label"], j["query"]), j["realigned"]) for j in jrows
+               if str(j["realigned"]).startswith("no: stopped after")]
     info = getattr(deps, "info", {})
     for c in calls:
         g = graph_rows.get((c["assembly"], c["unit"]))
@@ -1250,30 +1410,29 @@ def main(argv=None, deps=None, mm=None, now=None):
                        "note": NOTES.get((asm, chrom), "")})
     bprows += missing_junctions(calls, sides, unit_bp, graph_rows)
     groups = group_sharing(jrows, args.share_tolerance)
-    # the standard arrangement: windows around the carriers' positions, for assemblies without a junction there
-    windows, centers = [], collections.defaultdict(list)
-    by_bp_pos = collections.defaultdict(list)
+    # the standard arrangement: windows around the junctions' positions, for assemblies without a junction there
+    windows, centers = [], {}
+    by_bp_iv = collections.defaultdict(list)
     for (asm, bp), sd in sides.items():
         for side in ("L", "R"):
             for x in sd[side]:
-                lo, hi = side_interval(side, x["pos"], x["h"])
-                by_bp_pos[bp] += [lo, hi]
+                by_bp_iv[bp].append(side_interval(side, x["pos"], x["h"]))
     have = collections.defaultdict(set)
     for (asm, bp) in sides:
         have[bp].add(asm)
     for chrom, lst in bps.items():
+        marks = []
         for b in lst:
-            pos = by_bp_pos.get(b["id"])
+            ivs = by_bp_iv.get(b["id"], [])
+            pos = [x for iv in ivs for x in iv]
             cl = clusters_of(pos, args.cluster_gap) if pos else [[b["start"], b["end"]]]
             for n, c in enumerate(cl, 1):
                 windows.append({"tname": tname_of[chrom], "chromosome": chrom, "bp": b["id"], "cluster": n,
                                 "lo": max(0, min(c) - args.pad), "hi": min(len(_REF[tname_of[chrom]]), max(c) + args.pad),
                                 "carriers": have.get(b["id"], set())})
-            # map regions: one per cluster, clusters joined within 2 x --map-flank so that no two regions overlap
-            cl = clusters_of(pos, max(args.cluster_gap, 2 * args.map_flank)) if pos else [[b["start"], b["end"]]]
-            for n, c in enumerate(cl, 1):
-                centers[chrom].append({"name": b["id"] if len(cl) == 1 else "{}#{}".format(b["id"], n), "chromosome": chrom,
-                                       "tname": tname_of[chrom], "lo": min(c), "hi": max(c), "from_carriers": bool(pos)})
+            marks += [(lo, hi, b["id"]) for lo, hi in ivs] or [(b["start"], b["end"], b["id"])]
+        # map regions on the chromosome: marks within 2 x --map-flank share one, so that no two regions overlap
+        centers[chrom] = map_centers(marks, max(args.cluster_gap, 2 * args.map_flank), chrom, tname_of[chrom])
     print("Pass 2: the standard arrangement at {} windows ...".format(len(windows)), flush=True)
     t2 = []
     for r in rows:
@@ -1286,49 +1445,41 @@ def main(argv=None, deps=None, mm=None, now=None):
     res2 = run_all(pass2, t2, jobs)
     errors += [(r["assembly"], r["error"]) for r in res2 if r.get("error")]
     std = [s for r in res2 if not r.get("error") for s in r["standard"]]
-    # self-homology maps
-    print("Self-homology maps ...", flush=True)
-    reps, plots = [], {}
+    # self-homology maps: the reference, the standard assemblies, and every assembly with a junction near a breakpoint
     m = args.map_flank
+    mtasks = []
     for chrom in sorted(bps, key=chrom_key):
         tname = tname_of[chrom]
         rseq = _REF[tname]
-        panels = []
         ref_regions = []
         for c in centers[chrom]:
             a, z = max(0, c["lo"] - m), min(len(rseq), c["hi"] + m)
             ref_regions.append({"name": c["name"], "sequence": tname, "start": a, "end": z, "orientation": "+",
-                                "mark": (c["lo"] - a, c["hi"] - a), "seq": rseq[a:z]})
+                                "marks": [(lo - a, hi - a) for lo, hi in c["marks"]], "seq": rseq[a:z]})
         arrangements = [("reference", deps.reference_id, ref_regions)]
-        for r in res2:
-            if not r.get("error") and r["assembly"] in args.standard and r["regions"].get(chrom):
-                arrangements.append(("standard", r["assembly"], r["regions"][chrom]))
-        carriers = collections.defaultdict(list)
-        for r in good:
-            if r["regions"].get(chrom):
-                carriers[family_of(r["assembly"])].append(r)
-        for fam in sorted(carriers):
-            rep = min(carriers[fam], key=lambda r: (family_rank(r["assembly"]), r["assembly"]))
-            regions = rep["regions"][chrom]
-            seen = collections.Counter(x["name"] for x in regions)
-            k = collections.Counter()
-            for x in regions:                  # unique names when one label occurs twice
-                if seen[x["name"]] > 1:
-                    k[x["name"]] += 1
-                    x["name"] = "{}#{}".format(x["name"], k[x["name"]])
-            arrangements.append(("carrier", rep["assembly"], regions))
+        arrangements += [("standard", r["assembly"], r["regions"][chrom]) for r in res2
+                         if not r.get("error") and r["assembly"] in args.standard and r["regions"].get(chrom)]
+        arrangements += [("junctions", r["assembly"], r["regions"][chrom]) for r in sorted(good, key=lambda x: x["assembly"])
+                         if r["regions"].get(chrom)]
         for kind, asm, regions in arrangements:
-            if not regions:
-                continue
-            try:
-                hits = selfmap(regions, mm, outdir / "work" / "maps" / "{}_{}".format(chrom, asm))
-            except RuntimeError as err:
-                errors.append(("self-homology map {} {}".format(chrom, asm), str(err)))
-                continue
-            for row in classify_repeats(hits, regions, args.near):
-                reps.append(dict(row, chromosome=chrom, arrangement=kind, assembly=asm))
-            panels.append(("{}: {}".format(kind, asm), regions, hits))
-        plots[chrom] = panels
+            if regions:
+                mtasks.append({"chromosome": chrom, "kind": kind, "assembly": asm, "regions": regions, "mm": mm,
+                               "near": args.near, "pair_limit": args.pair_limit,
+                               "work": str(outdir / "work" / "maps" / "{}_{}_{}".format(chrom, kind, asm))})
+    print("Self-homology maps: {} maps, {} at a time ...".format(len(mtasks), jobs), flush=True)
+    res3 = run_all(map_worker, mtasks, jobs)
+    reps, plots, maprows = [], collections.defaultdict(list), []
+    for t, r in zip(mtasks, res3):
+        maprows.append(r)
+        reps += [dict(x, chromosome=r["chromosome"], arrangement=r["arrangement"], assembly=r["assembly"]) for x in r["repeats"]]
+        plots[r["chromosome"]].append(("{}: {}".format(r["arrangement"], r["assembly"]), t["regions"], r))
+        if r["status"] != "done":
+            errors.append(("self-homology map {} {} {}".format(r["chromosome"], r["arrangement"], r["assembly"]),
+                           r["error"] or r["status"]))
+            kept = Path(t["work"]) / "regions.fa"          # its input, for a look at what stopped it
+            if kept.exists():
+                (outdir / "stopped_maps").mkdir(exist_ok=True)
+                shutil.copy(kept, outdir / "stopped_maps" / "{}_{}_{}.fa".format(r["chromosome"], r["arrangement"], r["assembly"]))
     # candidates
     cands = [c for r in good for c in r["candidates"]]
     for c in cands:
@@ -1354,7 +1505,10 @@ def main(argv=None, deps=None, mm=None, now=None):
     pafkit.write_tsv(outdir / "standard.tsv", ["breakpoint", "cluster", "window", "assembly", "species", "spanned",
                                                "alignment", "substitutions", "n_bases", "indels", "records"], std)
     pafkit.write_tsv(outdir / "repeats.tsv", ["chromosome", "arrangement", "assembly", "class", "at_marks", "strand", "length",
-                                              "identity", "region1", "copy1", "distance1", "region2", "copy2", "distance2"], reps)
+                                              "seed_cover", "identity", "pair", "region1", "copy1", "distance1", "region2",
+                                              "copy2", "distance2"], reps)
+    pafkit.write_tsv(outdir / "maps.tsv", ["chromosome", "arrangement", "assembly", "regions", "bases", "hits", "rows",
+                                           "local_elsewhere", "pairs_aligned", "status", "seconds"], maprows)
     pafkit.write_tsv(outdir / "candidates.tsv", ["candidate", "assembly", "species", "submitter", "call", "opposite_fraction",
                                                  "main_query", "junctions", "labels", "nearest_end_bp", "inverted_reaches",
                                                  "reference_length"], cands)
@@ -1366,7 +1520,8 @@ def main(argv=None, deps=None, mm=None, now=None):
                 handle.write("\n".join(view_block(r)) + "\n")
     ctx = {"stamp": stamp, "minimap2": mm_version, "version": read_version(), "graph_path": graph_path, "calls": calls,
            "junctions": jrows, "breakpoints": bprows, "sharing": groups, "standard": std, "repeats": reps,
-           "candidates": cands, "errors": errors, "share_tolerance": args.share_tolerance, "near": args.near}
+           "candidates": cands, "errors": errors, "share_tolerance": args.share_tolerance, "near": args.near,
+           "maps": maprows, "pair_limit": args.pair_limit, "timeout": args.minimap2_timeout}
     write_summary(outdir / "summary.md", ctx)
     shutil.rmtree(outdir / "work", ignore_errors=True)
     inputs = {"units": {"path": str(args.units), "sha256": sha256(args.units)},
@@ -1374,21 +1529,22 @@ def main(argv=None, deps=None, mm=None, now=None):
               "reference": str(ref_path), "graph_check": str(graph_path) if graph_path else None}
     (outdir / "run.json").write_text(json.dumps({
         "script": "scripts/inversion_junctions.py", "repository_version": read_version(), "command": sys.argv,
-        "minimap2": mm_version, "realign": Minimap2.REALIGN, "selfmap": Minimap2.SELFMAP, "inputs": inputs,
+        "minimap2": mm_version, "realign": Minimap2.REALIGN, "selfmap": Minimap2.SELFMAP, "pairmap": Minimap2.PAIRMAP,
+        "timeout_s": args.minimap2_timeout, "inputs": inputs,
         "parameters": {k: str(v) for k, v in vars(args).items()}, "wall_s": round(time.time() - started, 1),
         "errors": [a for a, _ in errors]}, indent=1) + "\n")
     if not args.no_plots:
         (outdir / "dotplots").mkdir()
         for chrom, panels in plots.items():
-            if panels:
-                try:
-                    plot_maps(outdir / "dotplots" / "{}.png".format(chrom), chrom, panels)
-                except Exception as err:  # the tables are written; a figure is not worth the run
-                    errors.append(("dot plot {}".format(chrom), "{}: {}".format(type(err).__name__, err)))
+            try:
+                plot_maps(outdir / "dotplots" / "{}.png".format(chrom), chrom, panels)
+            except Exception as err:  # the tables are written; a figure is not worth the run
+                errors.append(("dot plot {}".format(chrom), "{}: {}".format(type(err).__name__, err)))
     print("Results written to {}".format(outdir))
-    print("Junctions used: {}; realigned: {}; breakpoints: {}; sharing groups: {}; repeat pairs: {}; errors: {}".format(
-        sum(1 for r in jrows if r["junction_id"]), sum(1 for r in jrows if r["realigned"] == "yes"), len(bprows),
-        len(groups), len(reps), len(errors)))
+    print("Junctions used: {}; realigned: {}; breakpoints: {}; sharing groups: {}; maps: {} of {} done; repeat pairs: {}; "
+          "errors: {}".format(sum(1 for r in jrows if r["junction_id"]), sum(1 for r in jrows if r["realigned"] == "yes"),
+                              len(bprows), len(groups), sum(1 for r in maprows if r["status"] == "done"), len(maprows),
+                              len(reps), len(errors)))
     for a, e in errors:
         print("  ERROR {}: {}".format(a, e.strip().splitlines()[-1]), file=sys.stderr)
     return 1 if errors else 0

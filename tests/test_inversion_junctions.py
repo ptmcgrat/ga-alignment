@@ -1,7 +1,8 @@
-"""Tests for scripts/inversion_junctions.py (zip 030), on synthetic genomes whose junctions are built base by base.
+"""Tests for scripts/inversion_junctions.py (zips 030, 031), on synthetic genomes whose junctions are built base by base.
 
 A toy aligner stands in for minimap2: exact maximal matches on both strands, which is what minimap2 reports on
-error-free sequence. No real PAF, genome, minimap2 or ga_common is needed."""
+error-free sequence. Without -c (the self-homology map) it reports 90% of a match's bases as matching, standing in for
+minimap2's seed cover; with -c, all of them. No real PAF, genome, minimap2 or ga_common is needed."""
 
 import collections
 import contextlib
@@ -63,7 +64,7 @@ def mems(q, t, minlen, k=16):
     return found
 
 
-def hits(qname, q, tname, t, minlen, skip_self=False):
+def hits(qname, q, tname, t, minlen, skip_self=False, cover=1.0):
     lines = []
     for strand, qq in (("+", q), ("-", rc(q))):
         for a, e, b, f in mems(qq, t, minlen):
@@ -71,8 +72,8 @@ def hits(qname, q, tname, t, minlen, skip_self=False):
             if skip_self and strand == "+" and qs == b and qe == f:
                 continue
             n = e - a
-            lines.append("\t".join(map(str, [qname, len(q), qs, qe, strand, tname, len(t), b, f, n, n, 60, "tp:A:P",
-                                             "cs:Z::{}".format(n)])))
+            lines.append("\t".join(map(str, [qname, len(q), qs, qe, strand, tname, len(t), b, f, int(n * cover), n, 60,
+                                             "tp:A:P", "cs:Z::{}".format(n)])))
     return lines
 
 
@@ -87,10 +88,11 @@ class ToyMinimap2(ij.Minimap2):
         if args == ["--version"]:
             return "toy-1\n"
         files = [a for a in args if a.endswith(".fa")]
-        if "-DP" in args:
+        if "-DP" in args:                                # the self-homology map, or two copies with -c
             recs = read_fa(files[0])
+            cover = 1.0 if "-c" in args else 0.9
             return "\n".join(line for qn, qs in recs for tn, ts in recs
-                             for line in hits(qn, qs, tn, ts, 100, skip_self=(qn == tn))) + "\n"
+                             for line in hits(qn, qs, tn, ts, 100, skip_self=(qn == tn), cover=cover)) + "\n"
         targets, query = read_fa(files[0]), read_fa(files[1])
         return "\n".join(line for qn, qs in query for tn, ts in targets for line in hits(qn, qs, tn, ts, 30)) + "\n"
 
@@ -155,7 +157,8 @@ CANDS = "unit\tchromosome\tbp1\tbp2\nLG15c\tLG15\t50000\t70000\n"
 ARGS = ["--min-contig", "20000", "--min-interior", "10000", "--min-background", "10000", "--flank-window", "20000",
         "--max-jump", "20000", "--min-segment", "5000", "--margin", "15000", "--anchor", "3000", "--slack", "1000",
         "--max-gap", "10000", "--map-flank", "2000", "--near", "500", "--cluster-gap", "5000", "--pad", "1000",
-        "--end-distance", "2000", "--standard", "AC_STD"]
+        "--end-distance", "2000", "--standard", "AC_STD", "--min-block", "2000"]
+FAMILY = ("YH_A", "YH_B")       # one family unit in the tests: both are still mapped
 
 
 def build_world(root):
@@ -174,6 +177,8 @@ def build_world(root):
         "AC_STD": {"NC_A": [(0, 100_000, "+")], "NC_B": [(0, 120_000, "+")], "NC_C": [(0, 80_000, "+")]},
         "MZ_STD": {"NC_B": [(0, 120_000, "+")], "NC_C": [(0, 80_000, "+")]},
         "YH_HAP": {"NC_B": [(0, 120_000, "+")]},           # one chromosome only, like YH_LG10Y
+        "CV_F": {"NC_A": [(0, 31_000, "+"), (31_000, 34_000, "-"), (34_000, 100_000, "+")],   # two junctions 3 kb apart
+                 "NC_B": [(0, 120_000, "+")], "NC_C": [(0, 80_000, "+")]},
     }
     genomes = root / "Genomes"
     scratch = root / "scratch"
@@ -343,14 +348,115 @@ class StandardArrangement(unittest.TestCase):
 
 class Repeats(unittest.TestCase):
     def test_inverted_repeat_at_both_breakpoints_counted_once(self):
-        regions = [{"name": "a", "sequence": "S", "start": 1000, "end": 2000, "orientation": "+", "mark": (500, 500)},
-                   {"name": "b", "sequence": "S", "start": 9000, "end": 10000, "orientation": "-", "mark": (400, 400)}]
-        h = {"qname": "a", "qs": 450, "qe": 750, "tname": "b", "ts": 300, "te": 600, "strand": "-", "matches": 290, "block": 300}
+        regions = [{"name": "a", "sequence": "S", "start": 1000, "end": 2000, "orientation": "+", "marks": [(100, 100), (500, 500)]},
+                   {"name": "b", "sequence": "S", "start": 9000, "end": 10000, "orientation": "-", "marks": [(400, 400)]}]
+        h = {"qname": "a", "qs": 450, "qe": 750, "tname": "b", "ts": 300, "te": 600, "strand": "-", "matches": 270, "block": 300}
         back = dict(h, qname="b", qs=300, qe=600, tname="a", ts=450, te=750)
-        rows = ij.classify_repeats([h, back], regions, 100)
-        self.assertEqual(len(rows), 1)
+        local = {"qname": "a", "qs": 800, "qe": 900, "tname": "a", "ts": 850, "te": 950, "strand": "+", "matches": 90, "block": 100}
+        rows, elsewhere = ij.classify_repeats([h, back, local], regions, 100)
+        self.assertEqual((len(rows), elsewhere), (1, 1))         # the local repeat lies away from both marks: counted
         r = rows[0]
-        self.assertEqual((r["class"], r["at_marks"], r["copy1"], r["copy2"]), ("inverted repeat", "both", "S:1450-1750", "S:9400-9700"))
+        self.assertEqual((r["class"], r["at_marks"], r["copy1"], r["copy2"], r["seed_cover"], r["identity"]),
+                         ("inverted repeat", "both", "S:1450-1750", "S:9400-9700", "0.900", ""))
+
+    def test_the_nearest_of_several_marks(self):
+        self.assertEqual(ij.mark_distance([(100, 100), (500, 600)], 650, 700), 50)
+        self.assertEqual(ij.mark_distance([(100, 100), (500, 600)], 0, 90), 10)
+        self.assertEqual(ij.mark_distance([(100, 100), (500, 600)], 90, 110), 0)
+
+    def test_close_junctions_share_one_region(self):
+        seqs = {"q": bytes(100_000), "r": bytes(50_000)}
+        marks = [("q", 33_000, 33_000, "2.1R|2.1R"), ("q", 30_000, 30_010, "2.1L|2.1L"), ("q", 70_000, 70_300, "2.1L|2.2L"),
+                 ("r", 1_000, 1_000, "2.1L|2.2L")]
+        regions = ij.junction_regions(marks, seqs, 2_000)
+        got = [(r["name"], r["sequence"], r["start"], r["end"], r["marks"]) for r in regions]
+        self.assertEqual(got, [("2.1L|2.1L+1", "q", 28_000, 35_000, [(2_000, 2_010), (5_000, 5_000)]),
+                               ("2.1L|2.2L#1", "q", 68_000, 72_300, [(2_000, 2_300)]),
+                               ("2.1L|2.2L#2", "r", 0, 3_000, [(1_000, 1_000)])])
+        self.assertEqual(len(regions[0]["seq"]), 7_000)
+        q = sorted((r["start"], r["end"]) for r in regions if r["sequence"] == "q")
+        self.assertTrue(all(a[1] <= b[0] for a, b in zip(q, q[1:])))      # no two regions of a sequence overlap
+
+    def test_reference_regions_by_breakpoint(self):
+        marks = [(9_100, 9_200, "x.1"), (1_000, 1_300, "2.1"), (1_500, 1_500, "2.1"), (9_000, 9_000, "2.1"),
+                 (20_000, 20_000, "2.1"), (1_500, 1_500, "2.1")]
+        c = ij.map_centers(marks, 4_000, "LG2", "NC_A")
+        self.assertEqual([(x["name"], x["lo"], x["hi"], x["marks"]) for x in c],
+                         [("2.1#1", 1_000, 1_500, [(1_000, 1_300), (1_500, 1_500)]),
+                          ("2.1+x.1", 9_000, 9_200, [(9_000, 9_000), (9_100, 9_200)]),
+                          ("2.1#2", 20_000, 20_000, [(20_000, 20_000)])])
+        self.assertEqual(ij.map_centers([(5, 5, "2.1")], 10, "LG2", "NC_A")[0]["name"], "2.1")
+
+
+class Maps(unittest.TestCase):
+    """One map at a time, as the workers run them."""
+
+    def task(self, work, mm, regions=None):
+        rnd = random.Random(31)
+        rand = lambda n: bytes(rnd.choice(b"ACGT") for _ in range(n))
+        r = rand(400)                       # the copies end exactly: the bases beyond them do not match
+        seq1 = rand(2_999) + b"A" + r + b"C" + rand(2_999)
+        seq2 = rand(2_999) + b"C" + rc(r) + b"A" + rand(2_999)
+        regions = regions or [{"name": "a", "sequence": "S", "start": 0, "end": len(seq1), "orientation": "+",
+                               "marks": [(3_100, 3_100)], "seq": seq1},
+                              {"name": "b", "sequence": "S", "start": 50_000, "end": 50_000 + len(seq2), "orientation": "+",
+                               "marks": [(3_300, 3_300)], "seq": seq2}]
+        return {"chromosome": "LG2", "kind": "reference", "assembly": "REF", "regions": regions, "mm": mm, "near": 500,
+                "pair_limit": 5, "work": str(work)}
+
+    def test_a_map_with_a_pair_aligned_base_by_base(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = ij.map_worker(self.task(Path(d) / "m", ToyMinimap2()))
+            self.assertFalse((Path(d) / "m").exists())                       # cleaned up when done
+        self.assertEqual((out["status"], out["regions"], out["bases"], out["pairs_aligned"]), ("done", 2, 12_800, 1))
+        r = next(x for x in out["repeats"] if x["class"] == "inverted repeat")
+        self.assertEqual((r["at_marks"], r["length"], r["seed_cover"], r["identity"], r["pair"]),
+                         ("both", 400, "0.900", "1.000", "aligned 400 bp"))
+        self.assertNotIn("_copies", r)
+        self.assertTrue(out["plot"] and all(len(x) == 7 for x in out["plot"]))
+
+    def test_beyond_the_pair_limit_nothing_is_aligned(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = self.task(Path(d) / "m", ToyMinimap2())
+            t["pair_limit"] = 0
+            out = ij.map_worker(t)
+        r = next(x for x in out["repeats"] if x["class"] == "inverted repeat")
+        self.assertEqual((r["identity"], r["pair"], out["pairs_aligned"]), ("", "not aligned (beyond the 0 longest)", 0))
+
+    def test_a_map_that_runs_too_long_is_stopped_and_kept(self):
+        class Slow(ToyMinimap2):
+            def selfmap(self, fasta):
+                raise ij.TimedOut("stopped after 5 s")
+        with tempfile.TemporaryDirectory() as d:
+            out = ij.map_worker(self.task(Path(d) / "m", Slow()))
+            self.assertTrue((Path(d) / "m" / "regions.fa").exists())        # its input stays for a look
+        self.assertEqual((out["status"], out["repeats"], out["plot"]), ("stopped after 5 s", [], []))
+        self.assertIn("stopped after 5 s", out["error"])
+
+    def test_a_pair_that_runs_too_long_leaves_the_map_done(self):
+        class SlowPair(ToyMinimap2):
+            def pairmap(self, fasta):
+                raise ij.TimedOut("stopped after 5 s")
+        with tempfile.TemporaryDirectory() as d:
+            out = ij.map_worker(self.task(Path(d) / "m", SlowPair()))
+        r = next(x for x in out["repeats"] if x["class"] == "inverted repeat")
+        self.assertEqual((out["status"], r["identity"], r["pair"], out["pairs_aligned"]), ("done", "", "stopped after 5 s", 0))
+
+    @unittest.skipIf(sys.platform == "darwin", "fork is unsafe on macOS; the script runs, and this test runs, on mzebra")
+    def test_maps_run_in_parallel(self):
+        with tempfile.TemporaryDirectory() as d:
+            tasks = [self.task(Path(d) / "m1", ToyMinimap2()), self.task(Path(d) / "m2", ToyMinimap2())]
+            tasks[1]["kind"] = "junctions"
+            outs = ij.run_all(ij.map_worker, tasks, 2)
+        self.assertEqual([(o["arrangement"], o["status"], o["pairs_aligned"]) for o in outs],
+                         [("reference", "done", 1), ("junctions", "done", 1)])
+
+    def test_minimap2_calls_are_stopped_after_the_limit(self):
+        with self.assertRaises(ij.TimedOut) as err:
+            ij.Minimap2("sleep", 1, timeout=1).run(["5"])
+        self.assertEqual(str(err.exception), "stopped after 1 s")
+        self.assertEqual(ij.Minimap2.SELFMAP, ["-DP", "-k19", "-w19", "-m200"])     # the cookbook's recipe exactly
+        self.assertEqual(ij.Minimap2.PAIRMAP, ["-c", "-DP", "-k19", "-w19", "-m200"])
 
 
 class ReadSequences(unittest.TestCase):
@@ -375,12 +481,17 @@ class Package(unittest.TestCase):
         if not HAVE_MPL:
             cls.argv.append("--no-plots")
         cls.mm = ToyMinimap2()
-        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-            cls.status = ij.main(cls.argv + ["--go", "--stamp", "20261208-000000"], deps=cls.deps, mm=cls.mm)
+        cls.families = ij.pl.FAMILIES
+        ij.pl.FAMILIES = cls.families + (FAMILY,)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                cls.status = ij.main(cls.argv + ["--go", "--stamp", "20261208-000000"], deps=cls.deps, mm=cls.mm)
+        finally:
+            ij.pl.FAMILIES = cls.families
         cls.out = cls.scratch / "pairwise" / "PW_v1" / "junctions" / "20261208-000000"
         cls.printed = out.getvalue()
         cls.tables = {n: pafkit.read_table(cls.out / (n + ".tsv")) for n in
-                      ("calls", "junctions", "breakpoints", "sharing", "standard", "repeats", "candidates")}
+                      ("calls", "junctions", "breakpoints", "sharing", "standard", "repeats", "candidates", "maps")}
 
     @classmethod
     def tearDownClass(cls):
@@ -393,11 +504,17 @@ class Package(unittest.TestCase):
 
     def test_ran_cleanly(self):
         self.assertEqual(self.status, 0, self.printed)
-        self.assertRegex(self.printed, r"self-test ok: inverted copy found \(5\d\d bp\); realignment found")
+        self.assertRegex(self.printed, r"self-test ok: inverted copy found \(5\d\d bp\); pair alignment identity 1.000; "
+                                       r"realignment found")
         self.assertFalse((self.out / "work").exists())
+        self.assertFalse((self.out / "stopped_maps").exists())
         run = json.loads((self.out / "run.json").read_text())
-        self.assertEqual((run["minimap2"], run["errors"]), ("toy-1", []))
-        self.assertTrue(any("-DP" in c for c in self.mm.calls) and any("asm5" in c for c in self.mm.calls))
+        self.assertEqual((run["minimap2"], run["errors"], run["timeout_s"]), ("toy-1", [], 600))
+        self.assertEqual((run["selfmap"], run["pairmap"]), (ij.Minimap2.SELFMAP, ij.Minimap2.PAIRMAP))
+        maps = [c for c in self.mm.calls if "-DP" in c and "-c" not in c]
+        pairs = [c for c in self.mm.calls if "-DP" in c and "-c" in c]
+        self.assertTrue(maps and pairs and any("asm5" in c for c in self.mm.calls))
+        self.assertIn("maps: {0} of {0} done".format(len(self.tables["maps"])), self.printed)
 
     def test_calls(self):
         calls = {(r["assembly"], r["unit"]): r["call"] for r in self.tables["calls"]}
@@ -460,7 +577,7 @@ class Package(unittest.TestCase):
         self.assertEqual([(r["group"], r["assemblies"], r["nearest_group"]) for r in g],
                          [("A", "RC_D,YH_A", "B (7 bp)"), ("B", "DT_C", "A (7 bp)")])
         g = self.row("sharing", label="2.1L|2.2L")
-        self.assertEqual((g["assemblies"], g["n_species"], g["families"]), ("AS_E,YH_A,YH_B", "2", "3"))
+        self.assertEqual((g["assemblies"], g["n_species"], g["families"]), ("AS_E,YH_A,YH_B", "2", "2"))   # YH_A, YH_B: one family
         self.assertEqual(self.row("junctions", assembly="RC_D", label="20a.1L|20a.2/20b.1L")["sharing_group"], "A")
 
     def test_the_standard_arrangement(self):
@@ -475,10 +592,26 @@ class Package(unittest.TestCase):
         kinds = {(r["arrangement"], r["assembly"]) for r in ir}
         self.assertIn(("reference", "MZ_REF"), kinds)
         self.assertIn(("standard", "AC_STD"), kinds)
-        self.assertIn(("carrier", "YH_A"), kinds)
+        self.assertIn(("junctions", "YH_A"), kinds)
         ref = next(r for r in ir if r["arrangement"] == "reference")
         self.assertEqual((ref["length"], ref["copy1"], ref["copy2"]), ("300", "NC_A:29800-30100", "NC_A:69900-70200"))
+        self.assertEqual((ref["seed_cover"], ref["identity"], ref["pair"]), ("0.900", "1.000", "aligned 300 bp"))
         self.assertFalse([r for r in self.tables["repeats"] if r["chromosome"] == "LG20" and r["at_marks"] == "both"])
+
+    def test_every_assembly_with_a_junction_is_mapped(self):
+        lg2 = {(r["arrangement"], r["assembly"]): r for r in self.tables["maps"] if r["chromosome"] == "LG2"}
+        for asm in ("YH_A", "YH_B", "AS_E", "CV_F"):                   # YH_A and YH_B are one family unit here
+            self.assertEqual(lg2[("junctions", asm)]["status"], "done")
+        self.assertEqual((lg2[("reference", "MZ_REF")]["regions"], lg2[("standard", "AC_STD")]["regions"]), ("2", "2"))
+        self.assertEqual({r["status"] for r in self.tables["maps"]}, {"done"})
+
+    def test_close_junctions_share_one_map_region(self):
+        cv = self.row("maps", chromosome="LG2", arrangement="junctions", assembly="CV_F")
+        js = [r for r in self.tables["junctions"] if r["assembly"] == "CV_F" and r["junction_id"]]
+        self.assertEqual(sorted(r["label"] for r in js), ["2.1L|2.1L", "2.1R|2.1R"])
+        span = max(int(r["query_end"]) for r in js) - min(int(r["query_start"]) for r in js)    # about 3 kb apart
+        self.assertEqual((cv["regions"], cv["bases"]), ("1", str(span + 2 * 2_000)))
+        self.assertFalse([r for r in self.tables["repeats"] if r["copy1"] == r["copy2"]])     # no overlap read as a repeat
 
     def test_candidate_evidence(self):
         c = self.row("candidates", candidate="LG15c", assembly="YH_A")
@@ -493,12 +626,39 @@ class Package(unittest.TestCase):
         self.assertIn(b">YH_A 2.1L|2.2L YH_A_LG2:", (self.out / "junctions.fa").read_bytes())
         summary = (self.out / "summary.md").read_text()
         for heading in ("## Calls", "## Junctions by label", "## Breakpoints", "## Sharing", "## The standard arrangement",
-                        "## Repeats at the breakpoints", "## Candidates", "## Read these first"):
+                        "## Self-homology maps", "## Repeats at the breakpoints", "## Candidates", "## Read these first"):
             self.assertIn(heading, summary)
         views = (self.out / "junction_views.txt").read_text()
         self.assertIn("**YH_A 20a.1R|20b.2L** (microhomology", views)
         if HAVE_MPL:
             self.assertTrue((self.out / "dotplots" / "LG2.png").exists())
+
+    def test_maps_that_run_too_long_are_stopped_and_reported(self):
+        class Slow(ToyMinimap2):
+            def selfmap(self, fasta):
+                if "maps" in Path(fasta).parts:
+                    raise ij.TimedOut("stopped after 600 s")
+                return super().selfmap(fasta)
+
+            def realign(self, targets, query):
+                if "CV_F" in Path(query).parts:
+                    raise ij.TimedOut("stopped after 600 s")
+                return super().realign(targets, query)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ij.main(self.argv + ["--go", "--stamp", "20261208-000003"], deps=self.deps, mm=Slow()), 1)
+        out = self.out.parent / "20261208-000003"
+        maps = pafkit.read_table(out / "maps.tsv")
+        self.assertEqual({r["status"] for r in maps}, {"stopped after 600 s"})
+        self.assertEqual(len(list((out / "stopped_maps").glob("*.fa"))), len(maps))
+        self.assertTrue((out / "stopped_maps" / "LG2_junctions_CV_F.fa").exists())
+        junctions = pafkit.read_table(out / "junctions.tsv")
+        self.assertEqual(len(junctions), len(self.tables["junctions"]))                     # the rest is complete
+        self.assertEqual({r["realigned"] for r in junctions if r["assembly"] == "CV_F" and r["junction_id"]},
+                         {"no: stopped after 600 s"})
+        self.assertIn("Not done", (out / "summary.md").read_text())
+        printed = err.getvalue()
+        self.assertIn("ERROR self-homology map LG2 reference MZ_REF: minimap2 stopped after 600 s", printed)
+        self.assertIn("ERROR realignment CV_F 2.1L|2.1L CV_F_LG2: no: stopped after 600 s", printed)
 
     def test_a_minimap2_that_misbehaves_stops_the_run(self):
         class Broken(ToyMinimap2):
