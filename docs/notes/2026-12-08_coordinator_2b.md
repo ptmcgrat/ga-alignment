@@ -5,13 +5,18 @@
 ## 1. Inversion breakpoints: who does what
 
 Project 2a plans a **breakpoint package** for the published inversions (LG2, LG9, LG10, LG11a, LG11b, LG13, LG20a,
-LG20b) and two candidates (section 3), from its pairwise alignments and its pangenome graph. It extends the breakpoint
-intervals 2a already reports for 2b (section 2):
+LG20b), from its pairwise alignments and its pangenome graph, and the evidence at two candidates (section 3). Like the
+breakpoint intervals 2a already reports for 2b (section 2), it is evidence per carrier, not a call: 2a's specification
+leaves calling breakpoints and arrangements, and refining the published intervals, to 2b.
 
-- both breakpoints of each inversion in every carrier assembly, at base level, in reference and assembly coordinates;
-- the junction sequences and their structure (blunt, microhomology, inserted or deleted sequence);
-- repeats spanning the breakpoints (inverted repeats and duplications, found by aligning the two breakpoint flanks to
-  each other), and dot plots.
+- for every carrier assembly, where the alignments and the graph place each junction, in reference and assembly
+  coordinates: to the base where the sequence allows, otherwise the narrowest interval and the reason (homology shared
+  by the two sides, an assembly gap, a contig end);
+- the junction sequences and their structure, compared with the standard arrangement in several assemblies, not the
+  reference alone: clean join, microhomology, longer homology, inserted sequence, lost sequence, short duplications;
+- repeats at the breakpoints (inverted repeats and duplications), found by aligning the two breakpoint regions with each
+  other in both arrangements, with dot plots;
+- which carriers share each junction, counted by family unit and by species.
 
 Explaining **how** the inversions formed is 2b's subject. Could 2b say:
 
@@ -44,11 +49,16 @@ Breakpoint intervals shared by the carriers, in the reference's (`MZ_NMK2024a`) 
    twin assembly of the same fish (`AS_SAMEA123396442`) is not reversed.
 4. `CV_CV2f` and `MC_MC3m` have 20a/20b unresolved in the graph, although their pairwise alignments show them inverted.
 
-Both candidates (1 and 2) lie near chromosome ends, where scaffold orientation errors are common; 2a will check them
-before treating either as an inversion.
+Both candidates (1 and 2) lie near chromosome ends, where scaffold orientation errors are common. 2a will report the
+evidence at their junctions (assembly gaps and contig ends, whether unbroken sequence spans each junction, and which
+assemblies, from which labs, carry each orientation). Whether either is an inversion or an assembly error is 2b's call.
 
 ## 4. For the owner
 
-**Polarity.** Should the formation analysis take the papers' polarity (the standard arrangement as ancestral; Blumer et
-al. 2025: chr 2, 10 and 13 arose within the deep benthics; chr 9, 11 and 20 are shared by Diplotaxodon and most
-benthics), or add an outgroup assembly such as Nile tilapia? An outgroup would be a new input for the data root.
+**Polarity.** Kumar et al. 2025 polarized all six inversions with genome alignments to two outgroups, Nile tilapia
+(*Oreochromis niloticus*) and *Pundamilia nyererei* (their Figure 3, figure supplement 8): for all six, the reference
+arrangement is the ancestral one. Blumer et al. 2025 polarized their inversions against the same two species (figs. S22
+and S23). The formation analysis takes that polarity. One question remains for the owner: should 2a add an outgroup
+assembly, to read the ancestral sequence at each breakpoint at base level? It would be a new input for the data root.
+Without it, 2a reads the ancestral side from several standard-arrangement assemblies of the radiation, not from the
+reference alone.
